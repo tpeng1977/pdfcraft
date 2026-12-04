@@ -1,3 +1,4 @@
+use super::added::TextFace;
 use super::marks::{MarkKind, matrix_number};
 use super::{Dict, Document, EditError, ObjRef, Object, Stream};
 
@@ -584,7 +585,20 @@ pub(crate) fn undrawable(c: char) -> EditError {
     EditError::Invalid(undrawable_message(c))
 }
 
+/// The refusal for text with `c` in `face`, which that face has no glyph for: the face is named,
+/// so the way out (pick a face that has it) is obvious.
+pub(crate) fn undrawable_in(face: &TextFace, c: char) -> EditError {
+    EditError::Invalid(format!(
+        "{} has no glyph for \"{c}\" (U+{:04X}); pick a face or font file that has it, as Add text does",
+        crate::added::face_name(face),
+        u32::from(c)
+    ))
+}
+
 /// The wording of the refusal for text with `c`, which the standard fonts can't draw.
 pub fn undrawable_message(c: char) -> String {
-    format!("the standard fonts can't draw \"{c}\" (U+{:04X}); only Western European characters can be added as text for now", u32::from(c))
+    format!(
+        "the standard fonts can't draw \"{c}\" (U+{:04X}); pick a face or font file that has it, as Add text does",
+        u32::from(c)
+    )
 }

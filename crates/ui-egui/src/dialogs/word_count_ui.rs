@@ -218,7 +218,7 @@ mod tests {
         let (intake, _) = craft::platform::open::FileIntake::new(Wake::none());
         let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::EventClipboard::new(|| 0, |_| Ok(0)));
         let watch = craft::platform::watch::FileWatch::new(Wake::none());
-        let services = crate::AppServices::new(Wake::none(), clipboard, None, None, intake, watch);
+        let services = crate::AppServices::new(Wake::none(), clipboard, None, intake, watch);
         PdfCraftApp::with_host(Arc::new(host), services)
     }
 

@@ -1,6 +1,6 @@
 use super::draw::{draw, params};
-use super::layout::{first_undrawable, is_thai, nums, shaped_arabic, thai_error};
-use super::types::{Added, AddedImage, AddedText, CHAR_SPACING_LIMIT, Family, Ink, MarkerScan, TAG};
+use super::layout::{cjk_error, first_undrawable, is_cjk, is_thai, nums, shaped_arabic, thai_error};
+use super::types::{Added, AddedImage, AddedText, CHAR_SPACING_LIMIT, Family, Ink, MarkerScan, TAG, TextFace, TextRun};
 use super::{Content, Dict, Document, EditError, GlyphError, MarkKind, ObjRef, Object, Stream, align_from, check, contents, page_list, place_tagged};
 
 /// A text item's gray or CMYK ink. Items written before inks, and an ink out of range or not
@@ -28,6 +28,52 @@ fn read_value<T>(doc: &Document, o: &Object, f: impl FnOnce(&Object) -> T) -> T 
     }
 }
 
+/// The face `d` names: `/Face << /Name (family) >>` for a bundled family, `/Face << /Path (file)
+/// /Index n >>` for a file. A face whose entry makes no sense is none, so the text keeps drawing
+/// in the standard font rather than with something never picked.
+fn face_of(doc: &Document, d: &Dict) -> Option<TextFace> {
+    let face = read_value(doc, d.get(b"Face")?, |o| o.as_dict().cloned())?;
+    let name = face.get(b"Name").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).filter(|s| !s.is_empty());
+    if let Some(name) = name {
+        return Some(TextFace::Builtin(name));
+    }
+    let path = face.get(b"Path").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).filter(|s| !s.is_empty())?;
+    let index = face.int(b"Index").unwrap_or(0).clamp(0, i64::from(u16::MAX)) as u16;
+    Some(TextFace::File { path, index })
+}
+
+/// The runs of an added text's `/Runs`: each a dict naming the bytes it covers and what differs.
+/// Entries that make no sense (no range, a face or size nothing can draw) are dropped by
+/// [`AddedText::tidy_runs`], which the caller runs over the result.
+fn runs_of(doc: &Document, runs: Option<&Object>) -> Vec<TextRun> {
+    let Some(entries) = runs.and_then(|o| doc.resolve(o).as_array().map(|a| a.to_vec())) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in &entries {
+        let resolved = doc.resolve(entry);
+        let d = match &*resolved {
+            Object::Dict(d) => d.clone(),
+            _ => continue,
+        };
+        let (Some(start), Some(end)) = (d.int(b"Start"), d.int(b"End")) else { continue };
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else { continue };
+        let size = d.get(b"Size").and_then(Object::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+        let color = d.get(b"Color").and_then(|c| doc.resolve(c).as_array().map(|a| a.to_vec())).and_then(|c| {
+            let [r, g, b] = c.as_slice() else { return None };
+            Some([r.as_f64()?, g.as_f64()?, b.as_f64()?])
+        });
+        let bold = d.get(b"Bold").and_then(|o| match o {
+            Object::Bool(b) => Some(*b),
+            _ => None,
+        });
+        let italic = d.get(b"Italic").and_then(|o| match o {
+            Object::Bool(b) => Some(*b),
+            _ => None,
+        });
+        out.push(TextRun { start, end, face: face_of(doc, &d), size, bold, italic, color });
+    }
+    out
+}
+
 fn parse(doc: &Document, d: &Dict) -> Option<Content> {
     let r = nums(doc, d.get(b"Rect"));
     let rect: [f64; 4] = r.try_into().ok()?;
@@ -50,6 +96,7 @@ fn parse(doc: &Document, d: &Dict) -> Option<Content> {
                 rect,
                 text,
                 family,
+                face: face_of(doc, d),
                 bold,
                 italic,
                 size: d.get(b"Size").and_then(Object::as_f64).unwrap_or(12.0),
@@ -59,7 +106,11 @@ fn parse(doc: &Document, d: &Dict) -> Option<Content> {
                 aligns: crate::paragraph_align::tidy(aligns, align),
                 // Items written before character spacing have none.
                 char_spacing: d.get(b"CharSpacing").and_then(Object::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0),
+                runs: Vec::new(),
             };
+            // Parts of the text drawn with another look (the Format text panel on a selection).
+            t.runs = runs_of(doc, d.get(b"Runs"));
+            t.tidy_runs();
             // An ink whose look isn't the stored colour (a file edited by hand) is none.
             t.drop_stale_ink();
             // One that stands is the ink as painted, finer digits dropped, and its look.
@@ -179,8 +230,13 @@ fn validate(c: &Content) -> Result<(), EditError> {
             if (r[2] - r[0]).abs() < 1.0 {
                 return Err(EditError::Invalid("the text box is too narrow".into()));
             }
-            if t.text.chars().any(is_thai) && pdfcraft_fonts::document_thai_font().is_none() {
+            // A picked face draws the text itself: the built-in Chinese and Thai faces are only
+            // needed when the item names none.
+            if t.face.is_none() && t.text.chars().any(is_thai) && pdfcraft_fonts::document_thai_font().is_none() {
                 return Err(thai_error(GlyphError::NoFont, &t.text));
+            }
+            if t.face.is_none() && t.text.chars().any(is_cjk) && pdfcraft_fonts::document_chinese_font().is_none() {
+                return Err(cjk_error(GlyphError::NoFont, &t.text));
             }
             // Without the Arabic face, `draw` decides for the Arabic letters themselves (#403): a new
             // item is refused with what's missing, and one that already holds Arabic stays movable.
@@ -194,7 +250,12 @@ fn validate(c: &Content) -> Result<(), EditError> {
                 first_undrawable(t)
             };
             if let Some(c) = undrawable {
-                return Err(crate::undrawable(c));
+                // A chosen face names itself in the refusal: telling someone the "standard fonts"
+                // could not draw a character they picked 黑体 for sends them looking wrong.
+                return Err(match &t.face {
+                    Some(face) => crate::undrawable_in(face, c),
+                    None => crate::undrawable(c),
+                });
             }
         }
         Content::Image(_) => {

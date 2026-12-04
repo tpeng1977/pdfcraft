@@ -32,7 +32,7 @@ fn shown_with_picks() -> (Harness<'static, crate::PdfCraftApp>, Arc<ScriptedFile
     let (intake, _) = craft::platform::open::FileIntake::new(Wake::none());
     let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::EventClipboard::new(|| 0, |_| Ok(0)));
     let watch = craft::platform::watch::FileWatch::new(Wake::none()).inline();
-    let services = crate::AppServices::new(Wake::none(), clipboard, None, None, intake, watch);
+    let services = crate::AppServices::new(Wake::none(), clipboard, None, intake, watch);
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
         crate::PdfCraftApp::install_runtime(&cc.egui_ctx);
         {

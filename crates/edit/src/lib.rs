@@ -75,8 +75,8 @@ pub use convert_colours::{ColourTarget, ConvertColours, Converted as ColoursConv
 pub use hairlines::{Fixed as HairlinesFixed, Hairlines, fix_hairlines};
 pub mod added;
 pub use added::{
-    Added, AddedImage, AddedText, Align, Content, Family, Ink, MarkerScan, add_content, delete_content, first_undrawable, isolate_content,
-    list_added, scan_markers, update_content,
+    Added, AddedImage, AddedText, Align, Content, Family, Ink, MarkerScan, TextFace, TextRun, add_content, delete_content, face_name, first_undrawable,
+    isolate_content, list_added, scan_markers, update_content,
 };
 
 mod apply;
@@ -88,7 +88,7 @@ pub use apply::{add_background, add_header_footer, add_watermark, marks_present,
 use marks::bates_start;
 pub use marks::{Background, Context, HeaderFooter, MarkKind, MarkSource, Watermark, expand};
 use marks::{matrix_number, n};
-pub(crate) use place::undrawable;
+pub(crate) use place::{undrawable, undrawable_in};
 #[cfg(test)]
 use place::{ISOLATION_MAX_DEPTH, OLD_WRAP_CLOSE, WRAP_CLOSE, WRAP_OPEN, is_wrap_close, page_fonts, stream_bytes, stream_tag, tagged, wrapper_role};
 use place::{Reach, check, check_on_top, contents, draw_on_top, lift_on_top, page_list, place_tagged, revealed_under_paint};
@@ -104,3 +104,4 @@ mod paragraph_spacing_break_tests;
 mod paragraph_spacing_tests;
 #[cfg(test)]
 mod tests;
+

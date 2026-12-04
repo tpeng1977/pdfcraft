@@ -348,7 +348,7 @@ mod idle_tests {
         let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::SystemClipboard::new());
         let (intake, _) = craft::platform::open::FileIntake::new(wake.clone());
         let watch = craft::platform::watch::FileWatch::new(wake.clone());
-        let services = crate::AppServices::new(wake, clipboard, recovery.map(Path::to_path_buf), None, intake, watch);
+        let services = crate::AppServices::new(wake, clipboard, recovery.map(Path::to_path_buf), intake, watch);
         (PdfCraftApp::with_host(Arc::new(host), services), files, jobs)
     }
 

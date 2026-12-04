@@ -91,7 +91,7 @@ fn app_with_intake(files: Arc<ScriptedFiles>, written: &Written) -> (PdfCraftApp
         },
     ));
     let (intake, sender) = FileIntake::new(Wake::none());
-    let services = AppServices::new(Wake::none(), clipboard, None, None, intake, FileWatch::new(Wake::none()).inline());
+    let services = AppServices::new(Wake::none(), clipboard, None, intake, FileWatch::new(Wake::none()).inline());
     (PdfCraftApp::with_host(Arc::new(Host::builder(crate::control::info()).files(files).build()), services), sender)
 }
 

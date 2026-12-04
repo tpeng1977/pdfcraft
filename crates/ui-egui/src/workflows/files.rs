@@ -74,7 +74,7 @@ pub(crate) struct InstalledFonts {
 fn picker_request(purpose: FilePurpose, multiple: bool) -> PickRequest {
     let request = if multiple { PickRequest::open_many(purpose.key()) } else { PickRequest::open(purpose.key()) };
     match purpose {
-        FilePurpose::TextFont { .. } => request.filter("TrueType / OpenType font", &["ttf", "otf"]),
+        FilePurpose::TextFont { .. } => request.filter("TrueType / OpenType font", &["ttf", "otf", "ttc", "otc"]),
         FilePurpose::RedactWords => request.filter(tl!("Text"), &["txt"]),
         FilePurpose::CreateMultiple | FilePurpose::CreateMultipleSeparate | FilePurpose::InsertPages | FilePurpose::Combine => {
             let all: Vec<&str> = std::iter::once("pdf").chain(pdfcraft_engine::CONVERTIBLE).collect();
@@ -350,6 +350,19 @@ impl PdfCraftApp {
         match purpose {
             FilePurpose::TextFont { page } => {
                 let Some((_, bytes)) = files.into_iter().next() else { return };
+                // A collection holds several faces; a file loaded by hand is its first face. The
+                // font menu lists every face of an installed collection separately.
+                let bytes = if pdfcraft_fonts::sfnt::is_face_collection(&bytes) {
+                    match pdfcraft_fonts::sfnt::extract_face(&bytes, 0) {
+                        Some(face) => face,
+                        None => {
+                            self.notify_tr("That font collection holds no readable face.");
+                            return;
+                        }
+                    }
+                } else {
+                    bytes
+                };
                 let bytes = Arc::new(bytes);
                 if !self.apply_edit(ctx, Edit::RegisterTextFont { page, bytes: bytes.clone() }) {
                     return;

@@ -7999,6 +7999,28 @@ fn hebrew_letters_the_page_font_lacks_use_the_hebrew_face() {
     assert_eq!(text::text_blocks(&reopen(&doc), 0).unwrap()[0].text, "עברית מלאה");
 }
 
+/// A character the item's own face lacks is refused by naming that face, not "the standard fonts":
+/// whoever picked 黑体 for a page needs to know 黑体 is what can't draw it, and pick another face.
+#[test]
+fn a_face_that_lacks_a_character_is_refused_by_name() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-face-refusal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Inter-Regular.ttf");
+    std::fs::write(&path, include_bytes!("../../../assets/fonts/Inter-Regular.ttf")).unwrap();
+    let t = AddedText {
+        rect: [20.0, 100.0, 250.0, 300.0],
+        text: "Latin 中文".into(),
+        size: 16.0,
+        face: Some(TextFace::File { path: path.to_string_lossy().into_owned(), index: 0 }),
+        ..AddedText::default()
+    };
+    assert_eq!(super::added::first_undrawable(&t), Some('中'));
+    let err = add_content(&mut fixture(), 0, &Content::Text(t)).unwrap_err().to_string();
+    assert!(err.contains("Inter") && err.contains("U+4E2D") && err.contains("no glyph"), "{err}");
+    assert!(!err.contains("standard fonts"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #2013: the dialog asks `first_undrawable` before offering OK, so it must refuse exactly what
 /// applying refuses: a Cyrillic footer was previewed (in the interface font) and then failed.
 #[test]
@@ -8079,22 +8101,56 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
     assert_eq!(shared[0], shared[1], "every page draws with the same fonts");
 }
 
+/// A text item may name the face it is drawn in — a bundled family, or a font file from this
+/// machine — and that face's own outlines are used, while the standard family stays its fallback
+/// for characters the face lacks. The face is written into the item, so a reopened document draws
+/// the same way, and the text stays selectable through the same ToUnicode map.
+#[test]
+fn added_text_draws_in_the_face_it_names() {
+    let Some(face) = pdfcraft_fonts::document_chinese_font() else {
+        eprintln!("skipping the picked-face checks: built without craft-fonts (set CRAFT_FONTS_DIR)");
+        return;
+    };
+    let mut doc = fixture();
+    let plain = AddedText { rect: [20.0, 100.0, 250.0, 300.0], text: "字形 Face 对照".into(), size: 16.0, ..AddedText::default() };
+    let picked = AddedText { face: Some(super::TextFace::Builtin(face.family.to_string())), ..plain.clone() };
+    assert!(picked.face.is_some());
+    // A picked face draws what it covers and refuses nothing there; the plain item takes the
+    // build's Chinese face all the same, which the streams below tell apart.
+    assert_eq!(super::added::first_undrawable(&picked), None);
+    add_content(&mut doc, 0, &Content::Text(plain.clone())).unwrap();
+    let plain_streams = streams(&reopen(&doc), 0);
+    let mut with_face = reopen(&doc);
+    add_content(&mut with_face, 0, &Content::Text(picked.clone())).unwrap();
+    let picked_streams = streams(&reopen(&with_face), 0);
+    assert_ne!(plain_streams, picked_streams, "the picked face draws its own outlines");
+    let opened = reopen(&with_face);
+    let items = list_added(&opened);
+    let item = items.iter().find(|a| matches!(&a.content, Content::Text(t) if t.face.is_some())).expect("the picked item reopens");
+    let Content::Text(t) = &item.content else { unreachable!() };
+    assert_eq!(t.face, picked.face, "the face rides along with the item");
+    assert!(streams(&opened, 0).iter().any(|s| s.contains("/PCAr")), "its glyphs are Type 3 outlines");
+    // The text map is written for it: `中` and the Latin letters copy back as typed.
+    let mapped: String = streams(&opened, 0).iter().map(|s| s.as_str()).collect();
+    assert!(!mapped.contains("(?)"), "nothing is written as a question mark");
+}
+
 /// #125: page-content tools refuse text the standard fonts can't draw instead of writing `?`,
 /// and leave the document untouched.
 #[test]
 fn page_text_the_standard_fonts_cant_draw_is_refused() {
     let mut doc = fixture();
     let before: Vec<Vec<String>> = (0..3).map(|p| streams(&reopen(&doc), p)).collect();
-    let text = AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: "日本語のテキスト".into(), ..AddedText::default() };
+    let text = AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: "Runic \u{16A0}".into(), ..AddedText::default() };
     let err = add_content(&mut doc, 0, &Content::Text(text)).unwrap_err().to_string();
-    assert!(err.contains("\"日\" (U+65E5)"), "{err}");
+    assert!(err.contains("U+16A0"), "{err}");
     let hf = HeaderFooter {
         text: ["Ελληνικά".into(), String::new(), String::new(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
     };
     assert!(add_header_footer(&mut doc, &[0, 1], &hf, true, &cx()).unwrap_err().to_string().contains("U+0395"));
-    let wm = Watermark { text: "机密".into(), ..Watermark::default() };
-    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+673A"));
+    let wm = Watermark { text: "\u{16A0}".into(), ..Watermark::default() };
+    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+16A0"));
     let after: Vec<Vec<String>> = (0..3).map(|p| streams(&reopen(&doc), p)).collect();
     assert_eq!(before, after, "a refused edit changes nothing");
     // Western European text, including what only WinAnsi (not Latin-1) has, still works.
@@ -8102,8 +8158,8 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
     add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
     // Retyping existing text is refused the same way, and the whole document is left as it was.
     let saved = write_incremental(&doc, &SaveOptions::default()).unwrap();
-    let retyped = AddedText { text: "Café 中".into(), ..text.clone() };
-    assert!(update_content(&mut doc, 0, 0, &Content::Text(retyped)).unwrap_err().to_string().contains("U+4E2D"));
+    let retyped = AddedText { text: "Café \u{16A0}".into(), ..text.clone() };
+    assert!(update_content(&mut doc, 0, 0, &Content::Text(retyped)).unwrap_err().to_string().contains("U+16A0"));
     assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), saved, "a refused update changes nothing");
     // A carriage return is checked where it would be drawn: added text splits on LF only, so
     // CRLF would leave a `?`; headers and watermarks split CRLF into lines, but not a lone CR.
@@ -8120,13 +8176,13 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
     let arabic = |text: &str| AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: text.into(), ..AddedText::default() };
     // U+061C is in the Arabic block but is a direction mark that's dropped, not shaped: it never
     // makes text drawable, nor (with the face) undrawable.
-    assert!(add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}中"))).is_err());
+    assert!(add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}\u{16A0}"))).is_err());
     if pdfcraft_fonts::arabic_has('م') {
         add_content(&mut doc, 0, &Content::Text(arabic("مرحبا Hello"))).unwrap();
         add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}Hello"))).unwrap();
-        for text in ["مرحبا 中", "\u{061C}中"] {
+        for text in ["مرحبا \u{16A0}", "\u{061C}\u{16A0}"] {
             let err = add_content(&mut doc, 0, &Content::Text(arabic(text))).unwrap_err().to_string();
-            assert!(err.contains("U+4E2D"), "{text:?}: {err}");
+            assert!(err.contains("U+16A0"), "{text:?}: {err}");
         }
     } else {
         // #403's own refusal says what's missing; the Add-text editor still keeps the draft.
@@ -8630,7 +8686,7 @@ fn added_thai_text_wraps_clusters_and_survives_reopen() {
     assert_eq!(super::added::lines(&narrow), ["กิ่", "กิ่", "กิ่"]);
     update_content(&mut doc, 0, 0, &Content::Text(AddedText { text: "แก้ไข น้ำ".into(), ..t.clone() })).unwrap();
     assert!(!own(&doc, 0).is_empty());
-    let bad = Content::Text(AddedText { text: "ไทย 日".into(), ..t });
+    let bad = Content::Text(AddedText { text: "ไทย \u{16A0}".into(), ..t });
     let before = list_added(&doc);
     assert!(update_content(&mut doc, 0, 0, &bad).is_err());
     assert_eq!(list_added(&doc), before);
@@ -17495,3 +17551,63 @@ fn census_retains_images_drawn_by_tiling_patterns_with_indirect_types() {
     set_image_content(&mut doc, 0, &[b"q 200 0 0 100 100 100 cm /Im0 Do Q /Pattern cs /P scn 0 0 10 10 re f"]);
     assert!(payload_after_delete(&mut doc, PRIVATE), "an indirect pattern type still draws its image");
 }
+
+/// A look set on a selection cuts the runs it lands on, so the bytes either side keep theirs, and
+/// the parts that say the same are joined: one run per stretch that differs from the item.
+#[test]
+fn a_look_set_on_a_selection_cuts_the_runs_it_lands_on() {
+    let mut t = AddedText { text: "上去下来".into(), size: 12.0, ..AddedText::default() };
+    // 上去 in 18 pt, 下来 in 24 pt bold.
+    t.set_run(0, 6, &TextRun { start: 0, end: 0, face: None, size: Some(18.0), bold: None, italic: None, color: None });
+    t.set_run(6, 12, &TextRun { start: 0, end: 0, face: None, size: Some(24.0), bold: Some(true), italic: None, color: None });
+    assert_eq!(t.runs.len(), 2, "{:?}", t.runs);
+    assert_eq!(t.size_at(4), 18.0);
+    assert!(t.bold_at(9));
+    // 去 takes 24 pt at the item's weight, splitting both neighbours.
+    t.set_run(3, 6, &TextRun { start: 0, end: 0, face: None, size: Some(24.0), bold: None, italic: None, color: None });
+    assert_eq!(t.runs.len(), 3, "{:?}", t.runs);
+    assert_eq!((t.runs[0].start, t.runs[0].end, t.size_at(1)), (0, 3, 18.0));
+    assert_eq!((t.runs[1].start, t.runs[1].end, t.size_at(4)), (3, 6, 24.0));
+    assert!(!t.bold_at(4), "去 keeps the item's weight");
+    assert!(t.bold_at(9));
+    // The same look set again joins back, and the item's own look set on it leaves no run at all.
+    t.set_run(3, 6, &TextRun { start: 0, end: 0, face: None, size: Some(24.0), bold: Some(true), italic: None, color: None });
+    assert_eq!(t.runs.len(), 2, "去 joins 下来's run");
+    t.set_run(0, t.text.len(), &TextRun { start: 0, end: 0, face: None, size: None, bold: None, italic: None, color: None });
+    assert!(t.runs.is_empty(), "a look the item already has says nothing: {:?}", t.runs);
+    // Ranges outside the text and empty ones are no-ops, never a run past the end.
+    t.set_run(12, 40, &TextRun { start: 0, end: 0, face: None, size: Some(9.0), bold: None, italic: None, color: None });
+    t.set_run(6, 6, &TextRun { start: 0, end: 0, face: None, size: Some(9.0), bold: None, italic: None, color: None });
+    assert!(t.runs.is_empty(), "{:?}", t.runs);
+}
+
+/// A text whose parts take other looks (the Format text panel on a selection): each part is drawn
+/// by its own size and face, and the parts survive a save and reopen.
+#[test]
+fn text_runs_draw_in_their_own_look_and_survive_a_reopen() {
+    let mut doc = fixture();
+    let mut t = AddedText { rect: [20.0, 100.0, 320.0, 180.0], text: "上去下来".into(), size: 12.0, ..AddedText::default() };
+    t.runs.push(TextRun { start: 0, end: 6, face: None, size: Some(18.0), bold: None, italic: None, color: None });
+    t.runs.push(TextRun {
+        start: 6,
+        end: t.text.len(),
+        face: Some(TextFace::Builtin("Noto Sans CJK SC".into())),
+        size: Some(24.0),
+        bold: Some(true),
+        italic: Some(true),
+        color: Some([0.8, 0.0, 0.0]),
+    });
+    t.tidy_runs();
+    add_content(&mut doc, 0, &Content::Text(t.clone())).unwrap();
+    let stored = list_added(&doc)[0].content.clone();
+    let Content::Text(stored) = stored else { panic!("text") };
+    assert_eq!(stored.runs, t.runs, "the runs reach the item");
+    // Two looks under one line: the bigger one sets the line's height.
+    let rect = super::added::text_rect(&t);
+    assert!((rect[3] - rect[1]) - 1.2 * 24.0 < 0.01, "{rect:?}");
+    let reopened = reopen(&doc);
+    let Content::Text(back) = list_added(&reopened)[0].content.clone() else { panic!("text") };
+    assert_eq!(back.runs, t.runs, "runs survive a save and reopen");
+    assert_eq!(back.text, t.text);
+}
+

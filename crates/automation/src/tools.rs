@@ -830,7 +830,7 @@ pub fn tools() -> Vec<ToolDef> {
         t(
             "page_add_text",
             "Add text to a page",
-            "Add text as page content (not a comment). Place it with at [x, y] (top-left, points from the top-left of the displayed page) and width (wrap width, default 200), or rect. Newlines start new lines; long lines wrap. Style: font helvetica/times/courier, size, bold, italic, color (#RRGGBB or a name, painted in RGB) or, for print, gray (0 black to 1 white, painted in DeviceGray) or cmyk ([c, m, y, k], each 0 to 1, painted in DeviceCMYK; [0, 0, 0, 1] is 100 K black), one of the three, align left/center/right, char_spacing (points after each character). Text must be Western European (WinAnsi) characters, or Arabic, Hebrew or Thai when the build has their craft-fonts faces (drawn right to left where the text is); others are refused. It stays editable with content_update. Undoable.",
+            "Add text as page content (not a comment). Place it with at [x, y] (top-left, points from the top-left of the displayed page) and width (wrap width, default 200), or rect. Newlines start new lines; long lines wrap. Style: font helvetica/times/courier, size, bold, italic, color (#RRGGBB or a name, painted in RGB) or, for print, gray (0 black to 1 white, painted in DeviceGray) or cmyk ([c, m, y, k], each 0 to 1, painted in DeviceCMYK; [0, 0, 0, 1] is 100 K black), one of the three, align left/center/right, char_spacing (points after each character). Text must be Western European (WinAnsi) characters, Arabic, Hebrew or Thai when the build has their craft-fonts faces (drawn right to left where the text is), or Chinese, Japanese and Korean (Han, kana, hangul and their punctuation) when the build has the craft-fonts Chinese face (Noto Sans CJK SC): those are drawn as vector outlines with a text map that keeps them selectable and searchable, and they wrap between characters, never before a closing mark. Other characters WinAnsi lacks (‖, α, ≤, −, …) are drawn from the bundled Inter face when it has them; anything no available face can show is refused. It stays editable with content_update. Undoable.",
         )
         .cmd("edit.text")
         .with(schema(
@@ -840,12 +840,29 @@ pub fn tools() -> Vec<ToolDef> {
                 "width": { "type": "number", "exclusiveMinimum": 0 },
                 "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                 "font": { "type": "string", "enum": ["helvetica", "times", "courier"] }, "size": { "type": "number", "minimum": 1, "maximum": 500 },
+                "face": { "type": "string", "description": "A bundled craft-fonts family (\"Noto Sans CJK SC\", \"LXGW WenKai Lite\"), or an installed family by the name it is known by (\"SimSun\", \"SimHei\", or 宋体, 黑体 on a Chinese Windows; see text_faces): draws the whole text, Latin and Chinese, in that face." },
+                "face_file": { "type": "string", "description": "A TrueType/OpenType file from text_font_files (e.g. C:\\Windows\\Fonts\\simhei.ttf): draws the whole text in that face, like Acrobat's installed fonts." },
+                "face_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Face number in a collection file (.ttc/.otc); 0 by default." },
                 "bold": { "type": "boolean" }, "italic": { "type": "boolean" }, "color": { "type": "string" },
                 "gray": { "type": "number", "minimum": 0, "maximum": 1, "description": "DeviceGray level, 0 black to 1 white (instead of color)." },
                 "cmyk": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 4, "maxItems": 4, "description": "DeviceCMYK [c, m, y, k], each 0 to 1 (instead of color); [0, 0, 0, 1] is 100 K black." },
                 "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
                 "aligns": { "type": "array", "maxItems": 4096, "items": { "type": "string", "enum": ["left", "center", "right", "justify", "inherit"] }, "description": "Each paragraph's (line's) own alignment, by index; inherit (or legacy null) follows align." },
                 "char_spacing": { "type": "number", "minimum": -500, "maximum": 500, "description": "Points after each character." },
+                "runs": {
+                    "type": "array", "maxItems": 4096,
+                    "items": { "type": "object",
+                        "properties": {
+                            "start": { "type": "integer", "minimum": 0, "description": "First byte of text the run covers (UTF-8)." },
+                            "end": { "type": "integer", "minimum": 0, "description": "Byte after the last one the run covers." },
+                            "face": { "type": "string", "description": "A face for these bytes only, as face takes it." },
+                            "face_file": { "type": "string" }, "face_index": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                            "size": { "type": "number", "minimum": 1, "maximum": 500 },
+                            "bold": { "type": "boolean" }, "italic": { "type": "boolean" }, "color": { "type": "string" },
+                        },
+                        "required": ["start", "end"] },
+                    "description": "Parts of the text drawn in another face, size, weight, slant or colour, by UTF-8 byte range, as Format text applies a selection: text outside them keeps the item's own look.",
+                },
             }),
             &["doc", "page", "text"],
         )),
@@ -865,12 +882,29 @@ pub fn tools() -> Vec<ToolDef> {
                     "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "index": { "type": "integer", "minimum": 1 },
                     "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }, "text": { "type": "string" },
                     "font": { "type": "string", "enum": ["helvetica", "times", "courier"] }, "size": { "type": "number", "minimum": 1, "maximum": 500 },
+                    "face": { "type": "string", "description": "A bundled family (see text_faces) or an installed one, by its English name or the name Windows shows (宋体, 黑体, Microsoft YaHei), to draw the text in; an empty string returns to the standard font." },
+                    "face_file": { "type": "string", "description": "A TrueType/OpenType file (from text_font_files) to draw the text in; an empty string returns to the standard font." },
+                    "face_index": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Face number in a collection file (.ttc/.otc); 0 by default." },
                     "bold": { "type": "boolean" }, "italic": { "type": "boolean" }, "color": { "type": "string" },
                     "gray": { "type": "number", "minimum": 0, "maximum": 1, "description": "DeviceGray level, 0 black to 1 white (instead of color)." },
                     "cmyk": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 4, "maxItems": 4, "description": "DeviceCMYK [c, m, y, k], each 0 to 1 (instead of color); [0, 0, 0, 1] is 100 K black." },
                     "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
                     "aligns": { "type": "array", "maxItems": 4096, "items": { "type": "string", "enum": ["left", "center", "right", "justify", "inherit"] }, "description": "Each paragraph's (line's) own alignment, by index; inherit (or legacy null) follows align." },
                     "char_spacing": { "type": "number", "minimum": -500, "maximum": 500, "description": "Points after each character." },
+                    "runs": {
+                        "type": "array", "maxItems": 4096,
+                        "items": { "type": "object",
+                            "properties": {
+                                "start": { "type": "integer", "minimum": 0, "description": "First byte of text the run covers (UTF-8)." },
+                                "end": { "type": "integer", "minimum": 0, "description": "Byte after the last one the run covers." },
+                                "face": { "type": "string", "description": "A face for these bytes only, as face takes it." },
+                                "face_file": { "type": "string" }, "face_index": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                                "size": { "type": "number", "minimum": 1, "maximum": 500 },
+                                "bold": { "type": "boolean" }, "italic": { "type": "boolean" }, "color": { "type": "string" },
+                            },
+                            "required": ["start", "end"] },
+                        "description": "Parts of the text drawn in another face, size, weight, slant or colour, by UTF-8 byte range, replacing the ones it had; empty clears them.",
+                    },
                     "rotate": { "type": "integer" }, "flip_h": { "type": "boolean" }, "flip_v": { "type": "boolean" },
                     "crop": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 0.95 }, "minItems": 4, "maxItems": 4, "description": "Fractions trimmed: left, bottom, right, top. Left and right together, and bottom and top together, trim at most 0.95." },
                     "image": { "type": "string", "description": "Replace the picture with this file." },
@@ -1741,10 +1775,13 @@ pub fn tools() -> Vec<ToolDef> {
             .destructive()
             .cmd("edit.edit_text")
             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "image": { "type": "integer", "minimum": 1 }, "path": { "type": "string" } }), &["doc", "page", "image", "path"])),
-        t("text_font_files", "List installed document fonts", "Discover openly licensed, embeddable TrueType/OpenType files on request. Optional directories (at most 16) restrict the scan; with --root, only that root is scanned by default and supplied folders must stay inside it. The scan skips symlinks, collections and invalid/licence-restricted fonts, with depth, entry and byte budgets. Select a returned path with text_font_import.")
+        t("text_faces", "List text faces", "The faces page_add_text and content_update draw added text with past the standard three: the bundled craft-fonts families (face, e.g. \"Noto Sans CJK SC\", \"LXGW WenKai Lite\") and the installed font files found on this machine (face_file, with face_index for a collection). A picked face draws the whole text — Latin and Chinese — as Acrobat's font menu does, written as vector outlines with a text map so the result stays selectable and searchable without the font installed. Call text_font_files to scan more folders.")
+            .ro()
+            .with(schema(json!({}), &[])),
+        t("text_font_files", "List installed document fonts", "Discover embeddable TrueType/OpenType files on request, including font collections (.ttc/.otc): every face of a collection is read separately and repacked as a standalone file in the app's font cache, and returned by that cached path. Optional directories (at most 16) restrict the scan; with --root, only that root is scanned by default and supplied folders must stay inside it. The scan skips symlinks, invalid fonts and fonts whose OS/2 permissions forbid embedding, with depth, entry and byte budgets. Select a returned path with text_font_import.")
             .ro().cmd("edit.edit_text")
             .with(schema(json!({"directories":{"type":"array","items":{"type":"string"},"maxItems":16}}), &[])),
-        t("text_font_import", "Load document font", "Load an explicitly selected, openly licensed full TrueType/OpenType face into a page. The program's family, embedding permissions and licence declaration are validated. Completes source subsets of the same face without replacing existing glyphs. Returns a font resource usable with text_edit.font_resource. Undoable; respects root confinement. No system-interface fallback is exported.")
+        t("text_font_import", "Load document font", "Load an explicitly selected full TrueType/OpenType face into a page (the first face of a collection). The program's family and OS/2 embedding permissions are validated. Completes source subsets of the same face without replacing existing glyphs. Returns a font resource usable with text_edit.font_resource. Undoable; respects root confinement. No system-interface fallback is exported.")
             .cmd("edit.edit_text")
             .with(schema(json!({"doc":doc(), "page":{"type":"integer","minimum":1}, "path":{"type":"string"}}), &["doc","page","path"])),
         t("text_fonts", "List document fonts", "List validated embedded source faces and approved full preview faces for a page. Full registered resources and bundled choices can be selected by text_edit.font_resource. builtin:thai explicitly replaces a paragraph or range with the bundled Noto Sans Thai; a build without that face never lists it and text_edit refuses it there (a page whose fonts fill the listing budget may also omit it, but text_edit still accepts it). preview_only faces cannot be selected.")

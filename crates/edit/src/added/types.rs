@@ -90,6 +90,30 @@ pub enum Align {
     Justify,
 }
 
+/// The face an added text is drawn with when the user picks one past the standard three: a
+/// bundled craft-fonts family (Noto Sans CJK SC, LXGW WenKai Lite), or a font file on this
+/// machine — 宋体 simsun.ttc, 微软雅黑 msyh.ttc, 黑体 SimHei… — as Acrobat's font menu offers the
+/// installed ones. Latin text then leaves the standard-14 font for these faces too, so a figure's
+/// caption is set in one font throughout.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextFace {
+    /// A craft-fonts family by name ("Noto Sans CJK SC", "LXGW WenKai Lite").
+    Builtin(String),
+    /// A font file, and the face's index when the file is a collection (.ttc/.otc); the faces the
+    /// installed-font scan lists are already repacked to standalone files, so `index` is 0.
+    File { path: String, index: u16 },
+}
+
+impl TextFace {
+    /// What the face picker shows for it.
+    pub fn label(&self) -> String {
+        match self {
+            TextFace::Builtin(name) => name.clone(),
+            TextFace::File { path, .. } => std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path).to_string(),
+        }
+    }
+}
+
 /// A device colour added text is painted in instead of RGB, for print files: a text's black in
 /// CMYK stays 100 K rather than a DeviceRGB black the printer separates into rich black.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,6 +175,10 @@ pub struct AddedText {
     pub rect: [f64; 4],
     pub text: String,
     pub family: Family,
+    /// A face past the standard three — an installed font file or a bundled family — that draws
+    /// this item instead; `family` then only names the standard font the text falls back to for
+    /// characters the face lacks. `None` keeps the standard-14 behaviour.
+    pub face: Option<TextFace>,
     pub bold: bool,
     pub italic: bool,
     pub size: f64,
@@ -168,9 +196,153 @@ pub struct AddedText {
     /// Paragraphs (lines typed with Enter) aligned other than [`AddedText::align`], by index;
     /// `None` and paragraphs past the end follow `align` ([`crate::paragraph_align`]).
     pub aligns: Vec<Option<Align>>,
+    /// Parts of the text drawn with another face, size, weight or colour (the "Format text" panel
+    /// applied to a selection), in order and disjoint.
+    pub runs: Vec<TextRun>,
+}
+
+/// A part of an added text drawn unlike the rest of it: the run of bytes `start..end` in the
+/// item's text takes this face, size, weight, slant or colour. `None` in a field keeps the item's
+/// own, so a run that only changes the face leaves the size alone as the item's size changes. Runs
+/// are ordered and never overlap; text outside them uses the item's own style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    /// The bytes of the item's text the run covers, `start < end`.
+    pub start: usize,
+    pub end: usize,
+    pub face: Option<TextFace>,
+    /// Absolute size in points.
+    pub size: Option<f64>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub color: Option<[f64; 3]>,
 }
 
 impl AddedText {
+    /// The run covering byte `at`, if any.
+    pub fn run_at(&self, at: usize) -> Option<&TextRun> {
+        self.runs.iter().find(|r| r.start <= at && at < r.end)
+    }
+
+    /// The face byte `at` is drawn with: its run's, else the item's.
+    pub fn face_at(&self, at: usize) -> Option<&TextFace> {
+        self.run_at(at).and_then(|r| r.face.as_ref()).or(self.face.as_ref())
+    }
+
+    /// The size the character starting at byte `at` is drawn at.
+    pub fn size_at(&self, at: usize) -> f64 {
+        self.run_at(at).and_then(|r| r.size).unwrap_or(self.size)
+    }
+
+    /// The RGB colour the character at byte `at` is painted in.
+    pub fn color_at(&self, at: usize) -> [f64; 3] {
+        self.run_at(at).and_then(|r| r.color).unwrap_or(self.color)
+    }
+
+    /// Whether the character at byte `at` is drawn bold.
+    pub fn bold_at(&self, at: usize) -> bool {
+        self.run_at(at).and_then(|r| r.bold).unwrap_or(self.bold)
+    }
+
+    /// Whether the character at byte `at` is drawn slanted.
+    pub fn italic_at(&self, at: usize) -> bool {
+        self.run_at(at).and_then(|r| r.italic).unwrap_or(self.italic)
+    }
+
+    /// Whether any run draws differently from the item.
+    pub fn has_runs(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
+    /// The runs put in order, freed of overlaps, empty ranges and ranges past the text: what a
+    /// reader (or another writer) may hand in unordered is made usable, not refused.
+    pub fn tidy_runs(&mut self) {
+        self.runs.retain(|r| r.start < r.end && r.end <= self.text.len());
+        self.runs.sort_by_key(|r| r.start);
+        let mut end = 0;
+        self.runs.retain_mut(|r| {
+            if r.start < end {
+                return false;
+            }
+            end = r.end;
+            true
+        });
+    }
+
+    /// Gives the bytes `start..end` the look `look` names, as Format text does when it is applied
+    /// to a selection: each field is the value those bytes take, `None` sending a field back to the
+    /// item's own, and the runs that were there are cut so the rest of them keeps its look.
+    pub fn set_run(&mut self, start: usize, end: usize, look: &TextRun) {
+        let end = end.min(self.text.len());
+        if start >= end {
+            return;
+        }
+        let mut next: Vec<TextRun> = Vec::new();
+        for r in std::mem::take(&mut self.runs) {
+            // Outside the range: as it was.
+            if r.end <= start || r.start >= end {
+                next.push(r);
+                continue;
+            }
+            // Overlapping it: what lies before and after keeps the run's own fields.
+            if r.start < start {
+                next.push(TextRun { end: start, ..r.clone() });
+            }
+            if r.end > end {
+                next.push(TextRun { start: end, ..r });
+            }
+        }
+        next.push(TextRun { start, end, ..look.clone() });
+        self.runs = next;
+        self.tidy_runs();
+        self.merge_runs();
+    }
+
+    /// Runs that say nothing (every field `None`: the item's own look) dropped, and neighbours
+    /// that say the same joined: the fewest runs for the same drawing, whatever order they came in.
+    fn merge_runs(&mut self) {
+        self.runs.retain(|r| r.face.is_some() || r.size.is_some() || r.bold.is_some() || r.italic.is_some() || r.color.is_some());
+        let mut joined: Vec<TextRun> = Vec::new();
+        for r in std::mem::take(&mut self.runs) {
+            match joined.last_mut() {
+                Some(prev)
+                    if prev.end == r.start
+                        && prev.face == r.face
+                        && prev.size == r.size
+                        && prev.bold == r.bold
+                        && prev.italic == r.italic
+                        && prev.color == r.color =>
+                {
+                    prev.end = r.end;
+                }
+                _ => joined.push(r),
+            }
+        }
+        self.runs = joined;
+    }
+
+    /// The runs carried through a retyping of the bytes `start..end` into `inserted` bytes, so the
+    /// text either side keeps its look and what was typed in a run takes it.
+    pub fn remap_runs(&mut self, start: usize, end: usize, inserted: usize) {
+        let delta = inserted as isize - (end.saturating_sub(start)) as isize;
+        let moved = |v: usize, delta: isize| (v as isize + delta).max(0) as usize;
+        for r in &mut self.runs {
+            if r.end <= start {
+                continue;
+            }
+            if r.start >= end {
+                r.start = moved(r.start, delta);
+                r.end = moved(r.end, delta);
+                continue;
+            }
+            // Overlapping the edit: the run keeps the text around it and covers what was typed.
+            r.start = r.start.min(start);
+            r.end = moved(r.end, delta).max(r.start + 1);
+        }
+        self.tidy_runs();
+        self.merge_runs();
+    }
+
     /// Paragraph `i`'s alignment.
     pub fn paragraph_align(&self, i: usize) -> Align {
         crate::paragraph_align::align_of(&self.aligns, i, self.align)
@@ -221,6 +393,7 @@ impl Default for AddedText {
             rect: [0.0; 4],
             text: String::new(),
             family: Family::Helvetica,
+            face: None,
             bold: false,
             italic: false,
             size: 12.0,
@@ -229,6 +402,7 @@ impl Default for AddedText {
             align: Align::Left,
             aligns: Vec::new(),
             char_spacing: 0.0,
+            runs: Vec::new(),
         }
     }
 }

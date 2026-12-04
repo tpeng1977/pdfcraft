@@ -788,6 +788,8 @@ struct BoxLayout {
     wrap: f32,
     /// The galley's top left on screen.
     origin: Pos2,
+    /// Screen points per page point: what a run's point size is drawn at.
+    zoom: f32,
 }
 
 /// The chars of each row of `galley` (without its line break) with its box, in the galley's space.
@@ -818,21 +820,21 @@ struct AddedTextHost<'a> {
     ctx: egui::Context,
     view: craft::behavior::CanvasView,
     layout: BoxLayout,
-    laid_out: Option<(String, Vec<Option<pdfcraft_engine::TextAlign>>, Arc<egui::Galley>)>,
+    laid_out: Option<(String, AddedText, Arc<egui::Galley>)>,
 }
 
 impl AddedTextHost<'_> {
-    /// The galley of the draft's text now, laid out again only when the text or its alignments changed.
+    /// The galley of the draft's text now, laid out again only when the text or its looks changed.
     fn galley(&mut self) -> Arc<egui::Galley> {
-        if let Some((text, aligns, galley)) = &self.laid_out
+        if let Some((text, style, galley)) = &self.laid_out
             && *text == self.draft.text
-            && *aligns == self.draft.style.aligns
+            && *style == self.draft.style
         {
             return Arc::clone(galley);
         }
-        let BoxLayout { font, color, letter_spacing, wrap, .. } = &self.layout;
-        let galley = aligned_galley(&self.ctx, &self.draft.text, &self.draft.style, font, *color, *letter_spacing, *wrap);
-        self.laid_out = Some((self.draft.text.clone(), self.draft.style.aligns.clone(), Arc::clone(&galley)));
+        let BoxLayout { font, color, letter_spacing, wrap, zoom, .. } = &self.layout;
+        let galley = aligned_galley(&self.ctx, &self.draft.text, &self.draft.style, font, *zoom, *color, *letter_spacing, *wrap);
+        self.laid_out = Some((self.draft.text.clone(), self.draft.style.clone(), Arc::clone(&galley)));
         galley
     }
 
@@ -868,6 +870,8 @@ impl TextEditorHost for AddedTextHost<'_> {
         let start = byte_at(&before, range.start);
         let end = byte_at(&before, range.end).max(start);
         self.draft.text.replace_range(start..end, text);
+        // The look of what was typed stays where it was typed; text either side keeps its own.
+        self.draft.style.remap_runs(start, end, text.len());
         // Each paragraph keeps its own alignment through the typing, the edit's place telling which of
         // two equal paragraphs changed.
         let caret = start + text.len();
@@ -995,7 +999,16 @@ fn draft_session(
     let background_ready = session.content.draft.as_ref().and_then(|d| d.index).is_some_and(|index| session.text_background.ready_added(page, index));
     let cv = &mut session.content;
     let draft = cv.draft.as_mut().filter(|d| d.page == page)?;
-    let font = crate::edit_text_ui::editor_font(&draft.style, (draft.style.size as f32 * zoom).clamp(1.0, 300.0));
+    let font = {
+        // The item's own look draws in its own face, as the page keeps it, not in an interface
+        // font that happens to look close.
+        let natural = match draft.style.family {
+            pdfcraft_engine::FontFamily::Courier => egui::FontFamily::Monospace,
+            _ => egui::FontFamily::Proportional,
+        };
+        let size = (draft.style.size as f32 * zoom).clamp(1.0, 300.0);
+        crate::face_fonts::font(&ctx, draft.style.face.as_ref(), natural, size, draft.style.bold)
+    };
     grow(&ctx, draft, &mut cv.layout, &font, zoom, page_width);
     let r = frame.screen_rect(draft.rect);
     let source_rect = draft.index.map(|_| frame.screen_rect(draft.style.rect));
@@ -1021,6 +1034,7 @@ fn draft_session(
         letter_spacing: (draft.style.char_spacing * f64::from(zoom)) as f32,
         wrap: (width - INSET.x * 2.0).max(1.0),
         origin: at + INSET,
+        zoom,
     };
     let origin = layout.origin;
     // A box still waiting for its focus was started in this pass by the press the editor also sees as a press on the
@@ -1124,7 +1138,14 @@ fn finish(cv: &mut ContentView, d: TextDraft, added: &[Added]) -> Option<Edit> {
     }
     let text = d.text.trim_end().to_string();
     let aligns = pdfcraft_engine::paragraph_align::remap(&d.text, &text, &d.style.aligns);
-    let d = TextDraft { style: AddedText { aligns, ..d.style }, ..d };
+    // Runs ending in the spaces the trim takes go with them, the rest of each kept: a slant or a
+    // face set on part of the text is not lost on leaving the box.
+    let mut style = AddedText { aligns, ..d.style };
+    for run in &mut style.runs {
+        run.end = run.end.min(text.len());
+    }
+    style.tidy_runs();
+    let d = TextDraft { style, ..d };
     match d.index {
         None if text.trim().is_empty() => None,
         None => {
@@ -1147,19 +1168,21 @@ fn finish(cv: &mut ContentView, d: TextDraft, added: &[Added]) -> Option<Edit> {
 
 /// `text` laid out as added text with `style` is drawn: each paragraph (line typed with Enter) wrapped
 /// to `wrap` and placed by its own alignment, a justified one with every row but its last
-/// stretched.
+/// stretched. Parts of the text a run gives another look are laid out and drawn in that look, in
+/// the very face the page will keep.
 fn aligned_galley(
     ctx: &egui::Context,
     text: &str,
     style: &AddedText,
     font: &egui::FontId,
+    zoom: f32,
     color: Color32,
     letter_spacing: f32,
     wrap: f32,
 ) -> std::sync::Arc<egui::Galley> {
     use pdfcraft_engine::TextAlign;
     let job = |text: &str, align: TextAlign| {
-        let mut job = spaced_job(text, font, color, letter_spacing, wrap, egui::Align::Min);
+        let mut job = text_job(ctx, text, style, font, zoom, color, letter_spacing, wrap, egui::Align::Min);
         job.justify = align == TextAlign::Justify;
         job
     };
@@ -1193,7 +1216,7 @@ fn aligned_galley(
         }
         start = end + 1;
     }
-    let whole = std::sync::Arc::new(spaced_job(text, font, color, letter_spacing, wrap, egui::Align::Min));
+    let whole = std::sync::Arc::new(text_job(ctx, text, style, font, zoom, color, letter_spacing, wrap, egui::Align::Min));
     std::sync::Arc::new(egui::Galley::concat(whole, &galleys, ctx.pixels_per_point()))
 }
 
@@ -1695,17 +1718,72 @@ pub(crate) fn image_panel(ui: &mut egui::Ui, img: &pdfcraft_engine::AddedImage) 
 /// The editor's layout of added text with character spacing. The page puts the spacing after every
 /// character, the last of a line included (`latin_width`), while epaint puts it only between
 /// characters: the wrap width gives up one spacing so both break lines at the same place.
-fn spaced_job(text: &str, font: &egui::FontId, color: Color32, letter_spacing: f32, wrap_width: f32, halign: egui::Align) -> egui::text::LayoutJob {
-    let format = egui::TextFormat { font_id: font.clone(), color, extra_letter_spacing: letter_spacing, ..Default::default() };
-    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
+/// `text` as one layout job: `font` and `color` for the item's own look, and a section per stretch
+/// a run draws differently — its face's own family (registered on first use), its size at `zoom`,
+/// its weight and colour — so the box shows each part as the page will draw it.
+#[allow(clippy::too_many_arguments)]
+fn text_job(
+    ctx: &egui::Context,
+    text: &str,
+    style: &AddedText,
+    font: &egui::FontId,
+    zoom: f32,
+    color: Color32,
+    letter_spacing: f32,
+    wrap_width: f32,
+    halign: egui::Align,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = (wrap_width - letter_spacing).max(0.0);
     job.halign = halign;
+    let own = egui::TextFormat { font_id: font.clone(), color, extra_letter_spacing: letter_spacing, italics: style.italic, ..Default::default() };
+    if style.runs.is_empty() {
+        job.append(text, 0.0, own);
+        return job;
+    }
+    // One section per stretch with the same run look; text outside runs takes the item's own.
+    let mut at = 0;
+    while at < text.len() {
+        let Some(first) = text[at..].chars().next() else { break };
+        let look = (style.face_at(at).cloned(), style.size_at(at), style.bold_at(at), style.color_at(at), style.italic_at(at));
+        let mut end = at + first.len_utf8();
+        while end < text.len() {
+            let Some(c) = text[end..].chars().next() else { break };
+            if (style.face_at(end).cloned(), style.size_at(end), style.bold_at(end), style.color_at(end), style.italic_at(end)) != look {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        if look == (style.face.clone(), style.size, style.bold, style.color, style.italic) {
+            job.append(&text[at..end], 0.0, own.clone());
+        } else {
+            let natural = match style.family {
+                pdfcraft_engine::FontFamily::Courier => egui::FontFamily::Monospace,
+                _ => egui::FontFamily::Proportional,
+            };
+            let font = crate::face_fonts::font(ctx, look.0.as_ref(), natural, (look.1 as f32 * zoom).clamp(1.0, 300.0), look.2);
+            job.append(
+                &text[at..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: font,
+                    color: crate::edit_text_ui::color32(look.3),
+                    extra_letter_spacing: letter_spacing,
+                    // The interface slants any face the same way the page does.
+                    italics: look.4,
+                    ..Default::default()
+                },
+            );
+        }
+        at = end;
+    }
     job
 }
 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
+    use pdfcraft_engine::TextRun;
 
     use super::*;
 
@@ -1883,6 +1961,52 @@ mod tests {
         assert!(!mb.ready() && !mb.pending());
     }
 
+    /// A part of the text with its own look (a run the Format text panel set on a selection) is
+    /// laid out in the editor in that size and colour, so the box shows it as the page will.
+    #[test]
+    fn the_editor_gives_a_run_its_own_size_and_colour() {
+        let ctx = egui::Context::default();
+        let base = egui::FontId::proportional(12.0);
+        let mut t = AddedText { text: "上去下来".into(), size: 12.0, ..Default::default() };
+        t.set_run(
+            6,
+            12,
+            &TextRun { start: 0, end: 0, face: None, size: Some(24.0), bold: Some(true), italic: Some(true), color: Some([0.8, 0.0, 0.0]) },
+        );
+        let job = text_job(&ctx, &t.text, &t, &base, 1.0, Color32::BLACK, 0.0, 200.0, egui::Align::Min);
+        assert_eq!(job.sections.len(), 2, "one section per look");
+        assert_eq!(job.sections[0].byte_range, egui::text::ByteIndex(0)..egui::text::ByteIndex(6));
+        assert_eq!(job.sections[1].byte_range, egui::text::ByteIndex(6)..egui::text::ByteIndex(12), "下来 alone takes the run's look");
+        assert_eq!(job.sections[1].format.font_id.size, 24.0);
+        assert_eq!(job.sections[1].format.color, Color32::from_rgb(204, 0, 0));
+        assert!(job.sections[1].format.italics, "the interface slants the run, not the box");
+        assert!(!job.sections[0].format.italics);
+
+        // Zones at the same zoom scale with it, and text with no runs keeps one section.
+        let job = text_job(&ctx, &t.text, &t, &base, 2.0, Color32::BLACK, 0.0, 200.0, egui::Align::Min);
+        assert_eq!(job.sections[1].format.font_id.size, 48.0);
+        let plain = AddedText { text: "上去下来".into(), size: 12.0, ..Default::default() };
+        let job = text_job(&ctx, &plain.text, &plain, &base, 1.0, Color32::BLACK, 0.0, 200.0, egui::Align::Min);
+        assert_eq!((job.sections.len(), job.sections[0].format.font_id.size), (1, 12.0));
+    }
+
+    /// Leaving the box trims the text's tail. A run that reached into the spaces the trim takes keeps
+    /// the text before them, so a slant or face set on the last words is not lost on leaving.
+    #[test]
+    fn finishing_a_box_keeps_a_run_that_ends_in_trimmed_spaces() {
+        let mut style = AddedText { text: String::new(), size: 12.0, ..Default::default() };
+        style.text = "上去下来 ".into();
+        style.set_run(6, 13, &TextRun { start: 0, end: 0, face: None, size: None, bold: None, italic: Some(true), color: None });
+        let d = TextDraft::new(1, None, [20.0, 200.0, 220.0, 220.0], "上去下来 ".into(), style);
+        let mut cv = ContentView::default();
+        let Some(Edit::AddText { text: added, .. }) = finish(&mut cv, d, &[]) else { panic!("no add") };
+        assert_eq!(added.text, "上去下来");
+        assert_eq!(added.runs.len(), 1, "the run kept its words, lost the space: {:?}", added.runs);
+        assert_eq!((added.runs[0].start, added.runs[0].end), (6, 12));
+        assert_eq!(added.runs[0].italic, Some(true));
+        assert!(added.italic_at(6) && !added.italic_at(0));
+    }
+
     /// #4245: the page counts the spacing after a line's last character too, so a line that fits
     /// only without it wraps in the saved text and must wrap in the editor.
     #[test]
@@ -1892,7 +2016,17 @@ mod tests {
             let mut h = egui_kittest::Harness::new_ui_state(
                 move |ui, n: &mut usize| {
                     let font = egui::FontId::proportional(14.0);
-                    let job = spaced_job("AAAA BBBB", &font, Color32::BLACK, 10.0, wrap, egui::Align::Min);
+                    let job = text_job(
+                        ui.ctx(),
+                        "AAAA BBBB",
+                        &AddedText { size: 14.0, ..Default::default() },
+                        &font,
+                        1.0,
+                        Color32::BLACK,
+                        10.0,
+                        wrap,
+                        egui::Align::Min,
+                    );
                     *n = ui.fonts_mut(|f| f.layout_job(job)).rows.len();
                 },
                 n,
@@ -1909,7 +2043,17 @@ mod tests {
             let mut h = egui_kittest::Harness::new_ui_state(
                 |ui, w: &mut f32| {
                     let font = egui::FontId::proportional(14.0);
-                    let job = spaced_job("AAAA BBBB", &font, Color32::BLACK, 10.0, f32::INFINITY, egui::Align::Min);
+                    let job = text_job(
+                        ui.ctx(),
+                        "AAAA BBBB",
+                        &AddedText { size: 14.0, ..Default::default() },
+                        &font,
+                        1.0,
+                        Color32::BLACK,
+                        10.0,
+                        f32::INFINITY,
+                        egui::Align::Min,
+                    );
                     *w = ui.fonts_mut(|f| f.layout_job(job)).rect.width();
                 },
                 w,

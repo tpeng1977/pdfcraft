@@ -170,7 +170,7 @@ fn services() -> AppServices {
     let recovery = std::env::temp_dir().join(format!("pdfcraft-pointer-{}", std::process::id()));
     let (intake, _sender) = craft::platform::open::FileIntake::new(Wake::none());
     let watch = craft::platform::watch::FileWatch::new(Wake::none()).inline();
-    AppServices::new(Wake::none(), clipboard, Some(recovery), None, intake, watch)
+    AppServices::new(Wake::none(), clipboard, Some(recovery), intake, watch)
 }
 
 /// The app with `pdf` open at `zoom` percent and its first frames run. The left panel stays

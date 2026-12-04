@@ -2,7 +2,7 @@ use super::state::{DocumentCopyJob, LeftPanel, LinkOrigin, Mode, PasswordPrompt,
 #[cfg(not(target_arch = "wasm32"))]
 use super::state::{OpenOutcome, OpenRequest, PendingRemoteLink};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{APP_INFO, PendingDestination, PendingOpen, UPDATE_APP, open_worker, recovery};
+use super::{APP_INFO, PendingDestination, PendingOpen, open_worker, recovery};
 use super::{
     CommentClip, DocId, DocView, PdfCraftApp, PrintDraft, PropsTab, RedactPrefs, RedactSearchDraft, Session, a11y_ui, actions_ui, canvas, chrome,
     combine_ui, comments, content_ui, dialogs, edit_text_ui, export_ui, fill_sign, i18n, measure_ui, object_ui, ocr_ui, ocr_verify, panes, persist,
@@ -44,18 +44,12 @@ pub(crate) use clipboard::{ObjectClipMark, copy_refused, print_refused};
 pub(crate) use files::same_file;
 pub(crate) use prefs::{MAX_AUTHOR_CHARS, date_text_for_pdf};
 
-/// Where the update check asks for the newest release, in place of GitHub (tests).
-#[cfg(not(target_arch = "wasm32"))]
-pub type UpdateSource = craft::update::updater::CheckSource;
-
 /// The services [`PdfCraftApp::with_host`] builds the app over: the real ones from
 /// [`AppServices::system`], or a test's (`Wake::none()`, an inline watch).
 pub struct AppServices {
     wake: Wake,
     clipboard: Clipboard,
     recovery_dir: Option<PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
-    updater: craft::update::updater::Updater,
     intake: FileIntake,
     #[cfg(not(target_arch = "wasm32"))]
     watch: craft::platform::watch::FileWatch<DocId>,
@@ -63,42 +57,22 @@ pub struct AppServices {
 
 impl AppServices {
     /// `wake` asks for a frame; `recovery_dir` is where autosaves go (`None`: autosave off);
-    /// `update_source` answers the update check in place of GitHub (`None`: GitHub); `intake`
-    /// holds the files to open; `watch` reports changes to open documents' files.
+    /// `intake` holds the files to open; `watch` reports changes to open documents' files.
     pub fn new(
         wake: Wake,
         clipboard: Clipboard,
         recovery_dir: Option<PathBuf>,
-        #[cfg(not(target_arch = "wasm32"))] update_source: Option<UpdateSource>,
         intake: FileIntake,
         #[cfg(not(target_arch = "wasm32"))] watch: craft::platform::watch::FileWatch<DocId>,
     ) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let updater = {
-            let updater = craft::update::updater::Updater::new(&UPDATE_APP, pdfcraft_engine::build_info::version().to_string());
-            match update_source {
-                Some(source) => updater.with_source(source),
-                None => updater,
-            }
-        };
         Self {
             wake,
             clipboard,
             recovery_dir,
-            #[cfg(not(target_arch = "wasm32"))]
-            updater,
             intake,
             #[cfg(not(target_arch = "wasm32"))]
             watch: reload::document_watch(watch),
         }
-    }
-
-    /// These services with `updater` in place of the one over the update source: an updater
-    /// whose update has already installed (craft-update's `Updater::ready_for_tests`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn with_updater(mut self, updater: craft::update::updater::Updater) -> Self {
-        self.updater = updater;
-        self
     }
 
     /// The desktop's or the browser's own services, waking `ctx`, reading the files to open from
@@ -109,7 +83,7 @@ impl AppServices {
         {
             let clipboard = Clipboard::new(craft::platform::clipboard::SystemClipboard::new());
             let watch = craft::platform::watch::FileWatch::new(wake.clone());
-            Self::new(wake, clipboard, recovery::prepare_platform_recovery_dir(), None, intake, watch)
+            Self::new(wake, clipboard, recovery::prepare_platform_recovery_dir(), intake, watch)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -182,7 +156,7 @@ impl PdfCraftApp {
     }
 
     /// The app unit tests start from: the default host (threads run its jobs, pickers answer Cancelled), no
-    /// wake-ups, no autosave folder, the GitHub update source, a fresh intake and an inline watch.
+    /// wake-ups, no autosave folder, a fresh intake and an inline watch.
     #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_unit_tests() -> Self {
@@ -196,7 +170,6 @@ impl PdfCraftApp {
         let services = AppServices::new(
             Wake::none(),
             Clipboard::new(craft::platform::clipboard::SystemClipboard::new()),
-            None,
             None,
             FileIntake::new(Wake::none()).0,
             craft::platform::watch::FileWatch::new(Wake::none()).inline(),
@@ -220,8 +193,6 @@ impl PdfCraftApp {
             wake,
             clipboard,
             recovery_dir,
-            #[cfg(not(target_arch = "wasm32"))]
-            updater,
             intake,
             #[cfg(not(target_arch = "wasm32"))]
             watch,
@@ -339,9 +310,6 @@ impl PdfCraftApp {
             fill_text_border_color: None,
             fill_text_border_shape: pdfcraft_engine::BorderShape::Rectangle,
             fill_text_default: fill_sign::TextBorder::NONE,
-            #[cfg(not(target_arch = "wasm32"))]
-            updater,
-            startup_check: false,
             printer_source: None,
             options_source: None,
             default_paper_source: None,
@@ -363,7 +331,6 @@ impl PdfCraftApp {
             last_session: Default::default(),
             session_keeper: Default::default(),
             reload_changed_files: true,
-            update_check_at_start: true,
             show_secured_notice: true,
             text_links: true,
             always_default_view: false,
@@ -701,21 +668,13 @@ impl eframe::App for PdfCraftApp {
         self.save_settings();
     }
 
-    /// Starts an update that waits for the exit. On macOS the process ends before the app is dropped.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.updater.start_pending_update();
-    }
-
-    /// Each frame's work before drawing: the update check, opens, control-channel requests, the
-    /// background jobs' results, and last the close path (the "save changes?" questions).
+    /// Each frame's work before drawing: opens, control-channel requests, the background jobs'
+    /// results, and last the close path (the "save changes?" questions).
     ///
     /// Last-resort guard (app-agents.md rule 13, #3914): a panic in a frame is reported and the app, with
     /// every open tab, keeps running; see `frame_guard`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.begin_logic();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.update_logic(ctx);
         self.guarded_frame(ctx, |app| app.logic_unguarded(ctx));
         self.run_close_path(ctx);
     }

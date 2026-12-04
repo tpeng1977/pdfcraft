@@ -392,7 +392,7 @@ mod tests {
         let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::SystemClipboard::new());
         let (intake, _) = craft::platform::open::FileIntake::new(wake.clone());
         let watch = craft::platform::watch::FileWatch::new(wake.clone());
-        PdfCraftApp::with_host(Arc::new(host), crate::AppServices::new(wake, clipboard, None, None, intake, watch))
+        PdfCraftApp::with_host(Arc::new(host), crate::AppServices::new(wake, clipboard, None, intake, watch))
     }
 
     /// The window's close is held, and the quit question asked, while a document has unsaved

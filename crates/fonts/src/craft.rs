@@ -26,6 +26,33 @@ pub fn ui_chinese_fonts() -> Vec<&'static EmbeddedFace> {
     CRAFT_FONTS.iter().filter(|f| f.has_script("Hans")).collect()
 }
 
+/// The face Chinese text is written into a PDF with: the first `Hans` face (Noto Sans CJK SC in
+/// the release-pinned craft-fonts). `None` when built without craft-fonts, and then Chinese text
+/// is refused with a sentence saying how to build it in.
+pub fn document_chinese_font() -> Option<&'static EmbeddedFace> {
+    CRAFT_FONTS.iter().find(|f| f.has_script("Hans"))
+}
+
+/// The craft-fonts face a document face name picks (`"Noto Sans CJK SC"`, `"LXGW WenKai Lite"`),
+/// the family's Regular face first, then any of its faces. `None` for a name no bundled family
+/// carries, and without craft-fonts.
+pub fn document_font_named(name: &str) -> Option<&'static EmbeddedFace> {
+    let family = || CRAFT_FONTS.iter().filter(move |f| f.family.eq_ignore_ascii_case(name));
+    family().find(|f| f.style == "Regular").or_else(|| family().next())
+}
+
+/// The bundled families' names, the distinct ones only, in manifest order: what a face picker
+/// offers as the build's own faces.
+pub fn document_font_families() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for face in CRAFT_FONTS.iter() {
+        if !out.iter().any(|name| name.eq_ignore_ascii_case(face.family)) {
+            out.push(face.family);
+        }
+    }
+    out
+}
+
 /// The `Arab` craft-fonts faces for Arabic-script interface text (file names, document titles),
 /// in manifest order. Empty when built without craft-fonts or when it has no Arabic face.
 pub fn ui_arabic_fonts() -> Vec<&'static EmbeddedFace> {

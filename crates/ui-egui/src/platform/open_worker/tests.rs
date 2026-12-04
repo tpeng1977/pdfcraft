@@ -107,7 +107,7 @@ impl Rig {
                     .files(host_files.clone())
                     .build();
                 let clipboard = Clipboard::new(SystemClipboard::new());
-                let services = AppServices::new(Wake::none(), clipboard, None, None, intake, FileWatch::new(Wake::none()).inline());
+                let services = AppServices::new(Wake::none(), clipboard, None, intake, FileWatch::new(Wake::none()).inline());
                 let mut app = PdfCraftApp::with_host(Arc::new(host), services);
                 app.set_option(&cc.egui_ctx, "language", "en").expect("language preference");
                 app.attach_control(ControlChannel::new(rx), None);

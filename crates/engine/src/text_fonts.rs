@@ -1,5 +1,8 @@
 //! Explicit document-font discovery. Interface fallbacks never enter this catalogue.
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use craft_font_catalog::{Catalog, FontEnv};
 
 #[derive(Clone, Debug)]
 pub struct FontFile {
@@ -8,20 +11,62 @@ pub struct FontFile {
     pub face: String,
 }
 
+/// The families the build's own craft-fonts faces carry (Noto Sans CJK SC, LXGW WenKai Lite…):
+/// what an added text's face picker lists past the installed files, and what `face` names.
+pub fn bundled_families() -> Vec<&'static str> {
+    pdfcraft_fonts::document_font_families()
+}
+
 /// The font folders of this platform, the system's and the user's, as the font catalogue lists
 /// them; discovery is performed only on request.
 pub fn installed_directories() -> Vec<PathBuf> {
-    craft_font_catalog::font_dirs(&craft_font_catalog::FontEnv::from_process())
+    craft_font_catalog::font_dirs(&FontEnv::from_process())
+}
+
+/// The machine's installed faces in one catalogue, scanned once per process. It is what the names
+/// a font is known by resolve through: the English family (`SimHei`) and the name Windows shows
+/// (`黑体`), at any of the family's styles, all reach the same face — a name in Chinese is as good
+/// as one in English, which is a basic expectation of a UTF-8 build, not a convenience.
+pub fn installed_catalog() -> &'static Arc<Catalog> {
+    static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let files = discover(&installed_directories()).into_iter().map(|f| f.path).collect();
+        Arc::new(Catalog::of_files(files))
+    })
+}
+
+/// The installed face a family name — English or the localized name Windows shows — and a style
+/// mean, as the file and face index an added text stores. `None` when the machine has no such
+/// family, so callers can say which name they could not find.
+pub fn face_named(family: &str, style: Option<&str>) -> Option<pdfcraft_edit::TextFace> {
+    let (face, _) = installed_catalog().resolve(family, style.unwrap_or("Regular"))?;
+    let path = face.path?;
+    Some(pdfcraft_edit::TextFace::File { path: path.to_string_lossy().into_owned(), index: u16::try_from(face.index).unwrap_or(0) })
 }
 
 /// Bounded scan with resolved roots and no descendant symlinks.
-/// Only standalone, openly licensed, embeddable faces are listed.
+/// Every face whose program can be read is listed: a font menu that leaves out the faces the
+/// machine's other applications offer (because their `/OS/2` permissions merely restrict
+/// embedding, or because they are variable) is the menu users compare against Word and call
+/// short. Nothing of the program is written into the document — Add text draws the glyphs as
+/// outlines — so listing, and drawing, needs only a readable face.
 /// The caller controls roots (automation resolves confinement before calling this).
 pub fn discover(roots: &[PathBuf]) -> Vec<FontFile> {
-    discover_budgeted(roots, 64u64 << 20)
+    // The font folders of Windows hold about 610 MB of programs, and a face a budget skipped is
+    // exactly the face a user expects to find: the allowance now covers a whole machine's fonts,
+    // the 4× read allowance keeps a folder of unusable files from stalling the scan.
+    discover_budgeted(roots, 1200u64 << 20)
 }
 
-/// Bounded scan with resolved roots and no descendant symlinks. `budget` caps the total
+/// The Chinese faces Windows installs, scanned before anything else: they sort late in a large
+/// font folder (s…, m…), so a budget that runs out in the Latin ones would never reach them — and
+/// they are the ones an Acrobat-style font menu is asked for first.
+const SYSTEM_CHINESE_FONTS: [&str; 10] =
+    ["simsun.ttc", "simhei.ttf", "simkai.ttf", "simfang.ttf", "msyh.ttc", "msyhbd.ttc", "msjh.ttc", "Deng.ttf", "simsunb.ttf", "STSONG.TTF"];
+
+/// Bounded scan with resolved roots and no descendant symlinks. A font program up to 64 MiB is
+/// read: Windows' Chinese faces are large (simsun.ttc 17.5 MB, msyh.ttc 18.8 MB, SimHei 9.3 MB)
+/// and each face of a collection is repacked to a standalone face below. `budget` caps the total
 /// size of the fonts listed: a rejected file (unreadable, not openly licensed, a duplicate)
 /// does not spend it. Every file read
 /// counts against four times the budget, so a folder of unusable fonts cannot stall the scan.
@@ -30,6 +75,17 @@ pub fn discover_budgeted(roots: &[PathBuf], mut budget: u64) -> Vec<FontFile> {
     // User font directories themselves are often links. Resolve only the explicitly
     // supplied roots; links found below them must not escape an automation read root.
     let mut pending: Vec<_> = roots.iter().take(16).filter_map(|r| r.canonicalize().ok()).map(|r| (r, 0usize)).collect();
+    // The root dirs are a stack: the Chinese files pushed now are read before their folders.
+    for root in roots.iter().take(16) {
+        for name in SYSTEM_CHINESE_FONTS {
+            let path = root.join(name);
+            if path.is_file() {
+                if let Ok(path) = path.canonicalize() {
+                    pending.push((path, 0));
+                }
+            }
+        }
+    }
     let mut files = Vec::new();
     let mut entries = 0usize;
     let mut read_allowance = budget.saturating_mul(4);
@@ -52,7 +108,7 @@ pub fn discover_budgeted(roots: &[PathBuf], mut budget: u64) -> Vec<FontFile> {
                 sorted_children.sort();
                 pending.extend(sorted_children.into_iter().rev().map(|p| (p, depth + 1)));
             }
-        } else if meta.is_file() && meta.len() <= (16 << 20) && font_extension(&path) {
+        } else if meta.is_file() && meta.len() <= (64 << 20) && font_extension(&path) {
             if meta.len() > budget || meta.len() > read_allowance {
                 continue;
             }
@@ -62,14 +118,32 @@ pub fn discover_budgeted(roots: &[PathBuf], mut budget: u64) -> Vec<FontFile> {
             if read.is_err() || bytes.len() != meta.len() as usize {
                 continue;
             }
-            if pdfcraft_fonts::embedding::validate_document_input(&bytes).is_err() {
-                continue;
+            // A collection (`.ttc`, `.otc`) holds several faces: each is repacked as a standalone
+            // font, because everything downstream reads single-face bytes. The repacked face is
+            // kept in the cache so the path a pick hands on leads to the face it named.
+            let mut candidates: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            if pdfcraft_fonts::sfnt::is_face_collection(&bytes) {
+                let count = pdfcraft_fonts::sfnt::face_count(&bytes);
+                for index in 0..count.min(64) {
+                    if let Some(face) = pdfcraft_fonts::sfnt::extract_face(&bytes, index) {
+                        if let Some(cached) = cache_face(&path, index, &face) {
+                            candidates.push((cached, face));
+                        }
+                    }
+                }
+            } else {
+                candidates.push((path, bytes));
             }
-            if let Ok((family, face)) = pdfcraft_fonts::embedding::names(&bytes) {
-                let key = font_content_key(&bytes);
-                if seen_face_content.insert((face.clone(), key)) {
-                    budget = budget.saturating_sub(meta.len());
-                    files.push(FontFile { path, family, face });
+            for (path, bytes) in candidates {
+                if pdfcraft_fonts::embedding::validate_outline(&bytes).is_err() {
+                    continue;
+                }
+                if let Ok((family, face)) = pdfcraft_fonts::embedding::names(&bytes) {
+                    let key = font_content_key(&bytes);
+                    if seen_face_content.insert((face.clone(), key)) {
+                        budget = budget.saturating_sub(bytes.len() as u64);
+                        files.push(FontFile { path: plain_path(&path), family, face });
+                    }
                 }
             }
         }
@@ -84,8 +158,54 @@ fn font_content_key(bytes: &[u8]) -> (usize, u64) {
     h.write(bytes);
     (bytes.len(), h.finish())
 }
+
+/// `path` as a person writes it: resolved roots come back as Windows verbatim paths
+/// (`\\?\C:\…`), which read fine but are no name to store in a document's `/Path`.
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 2 && rest.as_bytes()[1] == b':' => PathBuf::from(rest),
+        Some(rest) => PathBuf::from(format!(r"\\?\{}", rest)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Where repacked collection faces are kept: the app's own cache, never a document folder.
+fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let dir = base.join("PdfCraft").join("font-cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The standalone copy of `path`'s face `index`, written once per (file, face, content).
+fn cache_face(path: &Path, index: usize, face: &[u8]) -> Option<PathBuf> {
+    use std::hash::{DefaultHasher, Hasher};
+    let dir = cache_dir()?;
+    let mut h = DefaultHasher::new();
+    h.write(path.as_os_str().to_string_lossy().as_bytes());
+    h.write_usize(index);
+    h.write(face);
+    let stem = path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("face");
+    let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+    let out = dir.join(format!("{stem}-{index}-{:016x}.ttf", h.finish()));
+    if out.is_file() {
+        return Some(out);
+    }
+    // Written beside the target and renamed, so a half-written file is never listed.
+    let tmp = dir.join(format!("{stem}-{index}-{:016x}.part", h.finish()));
+    std::fs::write(&tmp, face).ok()?;
+    std::fs::rename(&tmp, &out).ok()?;
+    Some(out)
+}
+
 fn font_extension(path: &Path) -> bool {
-    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"))
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| {
+        e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf") || e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc")
+    })
 }
 
 #[cfg(test)]

@@ -116,7 +116,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     }
     let mut auto = automation(args)?;
     if let Some(script) = flag(args, "--script") {
-        let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
+        let text = read_script(script)?;
         let steps: Vec<serde_json::Value> = serde_json::from_str(&text).map_err(|e| format!("{script}: {e}"))?;
         if report {
             return run_script_report(&mut auto, &steps);
@@ -140,6 +140,35 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     }
     let content = auto.call(tool, &serde_json::Value::Object(obj)).map_err(|e| e.to_string())?;
     print_output(&auto, content, flag(args, "--out"))
+}
+
+/// A script file as text, in the encodings Windows writes without being asked: UTF-8 (with or
+/// without the byte-order mark Notepad puts in front) and UTF-16 little- or big-endian with a
+/// mark, which is what `Out-File` writes from PowerShell 5. Text that is neither is refused with
+/// the reason, rather than read as a jumble.
+fn read_script(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let utf8 = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).map_err(|_| format!("{path}: the script is not UTF-8 text; save it as UTF-8 or UTF-16"));
+    let utf16 = |bytes: &[u8], big_endian: bool| {
+        if bytes.len() % 2 != 0 {
+            return Err(format!("{path}: the script ends in the middle of a UTF-16 character"));
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| if big_endian { u16::from_be_bytes([pair[0], pair[1]]) } else { u16::from_le_bytes([pair[0], pair[1]]) })
+            .collect();
+        String::from_utf16(&units).map_err(|_| format!("{path}: the script is not valid UTF-16 text"))
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return utf8(rest);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, false);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, true);
+    }
+    utf8(&bytes)
 }
 
 /// Take `--automation-read-root` / `--automation-write-root` (each `--flag DIR` or `--flag=DIR`,

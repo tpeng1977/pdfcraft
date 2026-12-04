@@ -184,7 +184,6 @@ mod picture_tests {
                     Wake::none(),
                     craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::SystemClipboard::new()),
                     None,
-                    None,
                     craft::platform::open::FileIntake::new(Wake::none()).0,
                     craft::platform::watch::FileWatch::new(Wake::none()).inline(),
                 );

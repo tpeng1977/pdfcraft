@@ -554,6 +554,24 @@ impl Automation {
                 };
                 json!({"fonts": pdfcraft_engine::text_fonts::discover(&roots).into_iter().map(|f| json!({"path":f.path,"family":f.family,"font":f.face})).collect::<Vec<_>>()})
             }
+            "text_faces" => {
+                // The bundled families and the installed files the scan lists, in one answer: what
+                // page_add_text takes as `face` and `face_file`.
+                let roots = self.root.clone().map(|r| vec![r]).unwrap_or_else(pdfcraft_engine::text_fonts::installed_directories);
+                let files: Vec<_> = pdfcraft_engine::text_fonts::discover(&roots).into_iter().collect();
+                let mut chinese = Vec::new();
+                for family in ["SimSun", "Microsoft YaHei", "SimHei", "KaiTi", "FangSong", "DengXian", "Microsoft JhengHei"] {
+                    if let Some(f) = files.iter().find(|f| f.family.contains(family)) {
+                        chinese.push(json!({"face": f.family, "face_file": f.path, "found": true}));
+                    }
+                }
+                json!({
+                    "bundled": pdfcraft_fonts::document_font_families(),
+                    "chinese_faces": chinese,
+                    "files": files.len(),
+                    "note": "face takes a bundled family; face_file takes a path from text_font_files. A face_file that isn't listed can still be passed if the process can read it.",
+                })
+            }
             "text_font_import" => {
                 let page = self.page(&a)?;
                 let path = self.resolve(a.str("path")?, false)?;
@@ -563,6 +581,11 @@ impl Automation {
                 file.take((16 << 20) + 1).read_to_end(&mut bytes).map_err(failed)?;
                 if bytes.len() > 16 << 20 {
                     return Err(ToolError::InvalidArgs("font input exceeds 16 MiB".into()));
+                }
+                // A collection holds several faces: the first is the one a path names.
+                if pdfcraft_fonts::sfnt::is_face_collection(&bytes) {
+                    bytes = pdfcraft_fonts::sfnt::extract_face(&bytes, 0)
+                        .ok_or_else(|| ToolError::InvalidArgs("the font collection holds no readable face".into()))?;
                 }
                 let before: Vec<_> = self.doc(&a)?.text_editor_fonts(page).into_iter().map(|f| f.resource).collect();
                 let mut out = self.apply(&a, Edit::RegisterTextFont { page, bytes: Arc::new(bytes) })?;

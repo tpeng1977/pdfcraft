@@ -27,19 +27,13 @@ pub(crate) fn info() -> AppInfo {
     AppInfo { id: "pdfcraft", name: "PdfCraft", version: "test" }
 }
 
-/// The services a test gives the app: no wake-ups, no autosave folder, the real GitHub check source,
-/// a fresh file intake and an inline watch.
+/// The services a test gives the app: no wake-ups, no autosave folder, a fresh file intake and an
+/// inline watch.
 pub(crate) fn services() -> AppServices {
-    services_asking(None)
-}
-
-/// `services()` whose update check asks `update_source` in place of GitHub.
-pub(crate) fn services_asking(update_source: Option<craft::update::updater::CheckSource>) -> AppServices {
     AppServices::new(
         Wake::none(),
         craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::SystemClipboard::new()),
         None,
-        update_source,
         FileIntake::new(Wake::none()).0,
         FileWatch::new(Wake::none()).inline(),
     )

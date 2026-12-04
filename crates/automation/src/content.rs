@@ -2,7 +2,7 @@
 //! move/resize/retype/restyle it, delete it. Geometry is in points from the top-left of the
 //! displayed page (y down), like every other tool.
 
-use pdfcraft_engine::{ADDED_CHAR_SPACING_LIMIT, AddedContent, AddedText, Edit, FontFamily, TextAlign, TextInk};
+use pdfcraft_engine::{ADDED_CHAR_SPACING_LIMIT, AddedContent, AddedText, Edit, FontFamily, TextAlign, TextFace, TextInk, TextRun};
 use serde_json::{Value, json};
 
 use crate::comments::parse_color;
@@ -51,6 +51,74 @@ fn ink_arg(a: &Args) -> Result<Option<TextInk>> {
     Ok(Some(TextInk::Cmyk(cmyk)))
 }
 
+/// The face arguments: `face` (a bundled craft-fonts family, e.g. "Noto Sans CJK SC" or "LXGW
+/// WenKai Lite"), or `face_file` (a font file from `text_font_files`) with `face_index` for a
+/// collection. Either draws the whole item — Latin and Chinese — in that face, as Acrobat's font
+/// menu does; without them the standard `font` applies.
+/// A face by its bundled name or the name an installed font is known by (English or the Windows
+/// display name), or by a file and its number in the file. An empty string names none.
+fn resolve_face(name: Option<&str>, path: Option<&str>, index: Option<f64>) -> Result<Option<TextFace>> {
+    if path.as_deref() == Some("") || name.as_deref() == Some("") {
+        return Ok(None);
+    }
+    if let Some(path) = path {
+        let index = index.unwrap_or(0.0);
+        if !(index.is_finite() && index >= 0.0 && index <= 65535.0) {
+            return Err(bad("face_index takes the face's number in the file, from 0"));
+        }
+        if !std::path::Path::new(&path).is_file() {
+            return Err(bad(format!("face_file {path:?} is not a file")));
+        }
+        Ok(Some(TextFace::File { path: path.to_string(), index: index as u16 }))
+    } else if let Some(name) = name {
+        // A bundled family by its own name, else any installed face by the name it is known by —
+        // English (`SimHei`) or the one Windows shows (`黑体`): both are text, both resolve.
+        if let Some(named) = pdfcraft_fonts::document_font_named(name) {
+            Ok(Some(TextFace::Builtin(named.family.to_string())))
+        } else if let Some(face) = pdfcraft_engine::text_fonts::face_named(name, None) {
+            Ok(Some(face))
+        } else {
+            Err(bad(format!("no bundled family or installed face is called {name:?} (see text_faces)")))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn face_arg(a: &Args, t: &mut AddedText) -> Result<()> {
+    t.face = resolve_face(a.opt_str("face")?, a.opt_str("face_file")?, a.opt_num("face_index")?)?;
+    Ok(())
+}
+
+/// The `runs` of a text: parts drawn with another face, size, weight or colour, as the Format text
+/// panel writes them when it is applied to a selection. Each names the bytes it covers (`start`,
+/// `end`) and what differs; text outside them keeps the item's own look.
+fn runs_arg(a: &Args, t: &mut AddedText) -> Result<()> {
+    let Some(v) = a.get("runs") else { return Ok(()) };
+    let entries = v.as_array().ok_or_else(|| bad("runs must be an array of {start, end, face…} objects"))?;
+    let mut runs = Vec::new();
+    for entry in entries {
+        let start = entry.get("start").and_then(Value::as_u64).ok_or_else(|| bad("a run needs start (a byte of text)"))?;
+        let end = entry.get("end").and_then(Value::as_u64).ok_or_else(|| bad("a run needs end (a byte of text)"))?;
+        let face = resolve_face(
+            entry.get("face").and_then(Value::as_str),
+            entry.get("face_file").and_then(Value::as_str),
+            entry.get("face_index").and_then(Value::as_f64),
+        )?;
+        let size = entry.get("size").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+        let bold = entry.get("bold").and_then(Value::as_bool);
+        let italic = entry.get("italic").and_then(Value::as_bool);
+        let color = match entry.get("color").and_then(Value::as_str) {
+            Some(c) => Some(parse_color(c)?),
+            None => None,
+        };
+        runs.push(TextRun { start: start as usize, end: end as usize, face, size, bold, italic, color });
+    }
+    t.runs = runs;
+    t.tidy_runs();
+    Ok(())
+}
+
 /// Apply the style arguments to `t`.
 fn style(a: &Args, t: &mut AddedText) -> Result<()> {
     if let Some(s) = a.opt_num("size")? {
@@ -92,6 +160,8 @@ fn style(a: &Args, t: &mut AddedText) -> Result<()> {
         }
         t.char_spacing = c;
     }
+    face_arg(a, t)?;
+    runs_arg(a, t)?;
     Ok(())
 }
 
@@ -145,10 +215,43 @@ impl Automation {
                         v["type"] = json!("text");
                         v["text"] = json!(t.text);
                         v["font"] = json!(t.family.label());
+                        // The face the item is drawn with, when it isn't the standard font, named
+                        // the way its own program names it.
+                        if let Some(face) = &t.face {
+                            v["face"] = json!(pdfcraft_engine::text_face_name(face));
+                        }
                         v["size"] = json!(t.size);
                         v["bold"] = json!(t.bold);
                         v["italic"] = json!(t.italic);
                         v["char_spacing"] = json!(t.char_spacing);
+                        // Parts of the text drawn in another look, as Format text wrote them: the
+                        // bytes each covers and what differs from the item's own style.
+                        if t.has_runs() {
+                            v["runs"] = Value::Array(
+                                t.runs
+                                    .iter()
+                                    .map(|r| {
+                                        let mut o = json!({ "start": r.start, "end": r.end });
+                                        if let Some(face) = &r.face {
+                                            o["face"] = json!(pdfcraft_engine::text_face_name(face));
+                                        }
+                                        if let Some(size) = r.size {
+                                            o["size"] = json!(size);
+                                        }
+                                        if let Some(bold) = r.bold {
+                                            o["bold"] = json!(bold);
+                                        }
+                                        if let Some(italic) = r.italic {
+                                            o["italic"] = json!(italic);
+                                        }
+                                        if let Some(c) = r.color {
+                                            o["color"] = json!(format!("#{:02X}{:02X}{:02X}", (c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8));
+                                        }
+                                        o
+                                    })
+                                    .collect(),
+                            );
+                        }
                         // Text painted in a print colour space says so; RGB text has neither.
                         match t.painted_ink() {
                             Some(TextInk::Gray(g)) => v["gray"] = json!(g),
@@ -456,3 +559,4 @@ impl Automation {
         Ok(result)
     }
 }
+

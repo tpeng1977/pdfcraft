@@ -209,7 +209,6 @@ fn new_app() -> pdfcraft_ui_egui::PdfCraftApp {
         Wake::none(),
         Clipboard::new(SystemClipboard::new()),
         None,
-        None,
         FileIntake::new(Wake::none()).0,
         FileWatch::new(Wake::none()).inline(),
     );

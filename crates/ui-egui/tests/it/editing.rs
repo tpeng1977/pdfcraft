@@ -131,7 +131,6 @@ pub(crate) fn clipboard_app(ctx: &egui::Context, copies: &Copies) -> PdfCraftApp
         craft::host::Wake::none(),
         clipboard,
         None,
-        None,
         craft::platform::open::FileIntake::new(craft::host::Wake::none()).0,
         craft::platform::watch::FileWatch::new(craft::host::Wake::none()).inline(),
     );

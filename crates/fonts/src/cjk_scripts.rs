@@ -8,9 +8,11 @@ pub const WHOLE_CJK_FAMILIES: [&str; 3] = ["Shippori Mincho", "BIZ UDPGothic", "
 /// Any other CJK face over this size is left out.
 pub const MAX_OTHER_CJK_BYTES: u64 = 4 << 20;
 
-/// Reviewed native-only UI fallback from the separate Chinese manifest.
-/// It is never included in the browser payload. Other CJK families keep the 4 MiB cap.
-pub const NATIVE_UI_CJK_FAMILIES: [&str; 1] = ["LXGW WenKai Lite"];
+/// Reviewed native-only faces from the separate Chinese manifest, and the pinned Noto Sans CJK SC
+/// (the sans Chinese document face, 15.7 MiB): an added text's face menu offers them beside the
+/// installed files. They are never included in the browser payload; other CJK families keep the
+/// 4 MiB cap.
+pub const NATIVE_UI_CJK_FAMILIES: [&str; 2] = ["LXGW WenKai Lite", "Noto Sans CJK SC"];
 pub const MAX_NATIVE_UI_CJK_BYTES: u64 = 16 << 20;
 
 /// ISO 15924 codes of the Han, Japanese and Korean scripts, Hangul on its own included.

@@ -44,14 +44,8 @@ fn harness() -> (Harness<'static, PdfCraftApp>, Arc<ScriptedFiles>) {
     let host = Arc::new(Host::builder(AppInfo { id: "pdfcraft", name: "PdfCraft", version: "0" }).jobs(jobs.clone()).files(files.clone()).build());
 
     let (intake, _sender) = FileIntake::new(Wake::none());
-    let services = AppServices::new(
-        Wake::none(),
-        Clipboard::new(EventClipboard::new(|| 0, |_| Ok(0))),
-        None,
-        None,
-        intake,
-        FileWatch::new(Wake::none()).inline(),
-    );
+    let services =
+        AppServices::new(Wake::none(), Clipboard::new(EventClipboard::new(|| 0, |_| Ok(0))), None, intake, FileWatch::new(Wake::none()).inline());
 
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
         crate::support::install_runtime(&cc.egui_ctx);

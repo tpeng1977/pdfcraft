@@ -1798,11 +1798,11 @@ title = "Help ▸ Check for updates"
 area = "B"
 tier = "P2"
 milestone = "M3"
-status = "partial"
-commands = ["help.check_updates"]
+status = "na"
+commands = []
 tools = []
-evidence = ["crates/ui-egui/tests/it/updates.rs::a_newer_release_is_offered_for_download", "crates/ui-egui/tests/it/updates.rs::the_preference_keeps_the_check_at_start_from_reaching_the_network", "crates/ui-egui/tests/it/updates.rs::settings_from_the_old_opt_in_leave_the_check_at_start_on"]
-notes = "asks GitHub Releases through craft-update at start (desktop app only) and on request, offers the release page, and updates and restarts in place where the install type allows it; an install waits while documents are unsaved; Preferences ▸ Check for updates when PdfCraft starts (update_check_at_start, on by default) turns the check at start off, leaving only the request from the Help menu; turning it on takes effect at the next start"
+evidence = []
+notes = "Left out of the private Joyshop build on purpose: this tree ships as Joyshop V1.1, not as an upstream release, so the app has no update check, no Help ▸ Check for updates and no self-update — it never asks a release server, GitHub Releases included, whether a newer version exists. The craft facade is built without its `update` feature and the updater, its dialog, the preference and the Windows `--finish-update` helper are gone from the source."
 
 [[feature]]
 id = "view.single-key-accelerators"

@@ -97,7 +97,7 @@ pub fn shown_notice(h: &Harness<'_, PdfCraftApp>) -> Option<String> {
 /// file intake and an inline file watch, over `clipboard`.
 pub fn services(clipboard: RecordingClipboard) -> AppServices {
     let (intake, _sender) = FileIntake::new(Wake::none());
-    AppServices::new(Wake::none(), Clipboard::new(clipboard), None, None, intake, FileWatch::new(Wake::none()).inline())
+    AppServices::new(Wake::none(), Clipboard::new(clipboard), None, intake, FileWatch::new(Wake::none()).inline())
 }
 
 fn app_info() -> AppInfo {

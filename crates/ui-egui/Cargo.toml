@@ -57,10 +57,11 @@ unicode-bidi = "0.3"
 skrifa = "0.44"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Help ▸ Check for updates: the facade's update crate builds only natively. The file service and the save flow
-# (`dialogs`) sit on rfd's blocking panels and threads, so they are native too; the web saves through the
-# platform's BrowserFiles (`editing/save.rs`).
-craft = { workspace = true, features = ["update", "platform-clipboard-system", "dialogs"] }
+# The file service and the save flow (`dialogs`) sit on rfd's blocking panels and threads, so
+# they are native; the web saves through the platform's BrowserFiles (`editing/save.rs`).
+# The private Joyshop build asks no release server for a newer version, so the facade's `update`
+# feature (Help ▸ Check for updates, the check at start, self-update) is not compiled in.
+craft = { workspace = true, features = ["platform-clipboard-system", "dialogs"] }
 # Control-channel tokens.
 getrandom = "0.4"
 # Create ▸ Clipboard (images; already in the tree through egui-winit).
@@ -113,11 +114,6 @@ toml = "1"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Only synthetic attribute fixtures use xattr; product reads/writes use rustix.
 xattr = "1.6"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-# `Updater::ready_for_tests` (through the facade): an updater whose update has installed, for the
-# Restart to Update screen tests.
-craft-update = { workspace = true, features = ["screen-testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3.27"

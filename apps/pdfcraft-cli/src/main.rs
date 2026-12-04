@@ -89,6 +89,8 @@ pdfcraft-cli tools                                       automation tools and th
 pdfcraft-cli run    <tool> [key=value …] [--root DIR] [--out image.png]
 pdfcraft-cli run    --script steps.json [--root DIR] [--report]
                       [{\"tool\": \"doc_open\", \"args\": {…}}, …]; --report prints one JSON document for the run
+                      scripts read as UTF-8 (a byte-order mark is fine) or UTF-16 with a mark, so
+                      Chinese text, font names and paths in a script need no escaping
 ",
     mcp_usage!(),
     "\

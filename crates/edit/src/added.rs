@@ -15,6 +15,7 @@ use unicode_bidi::{Level, ParagraphBidiInfo};
 use crate::{EditError, MarkKind, check, contents, matrix_number, n, page_list, place_tagged};
 
 mod draw;
+mod face;
 mod layout;
 mod store;
 mod types;
@@ -29,10 +30,11 @@ pub(crate) use layout::WRAP_CALLS;
 #[cfg(test)]
 pub(crate) use layout::shaped_width;
 pub use layout::{PASTE_STEP, first_undrawable, lines, paste_place, paste_rect, text_rect, text_width};
+pub use face::name as face_name;
 #[cfg(test)]
 use pdfcraft_fonts::ShapedCluster;
 pub use store::{add_content, delete_content, isolate_content, list_added, scan_markers, update_content};
-pub use types::{Added, AddedImage, AddedText, Align, CHAR_SPACING_LIMIT, Family, Ink, MarkerScan};
+pub use types::{Added, AddedImage, AddedText, Align, CHAR_SPACING_LIMIT, Family, Ink, MarkerScan, TextFace, TextRun};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -90,3 +92,4 @@ fn align_from(code: Option<i64>) -> Align {
 mod arabic_tests;
 #[cfg(test)]
 mod thai_tests;
+

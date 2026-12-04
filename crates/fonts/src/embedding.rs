@@ -31,10 +31,14 @@ pub fn covers(bytes: &[u8], text: &str) -> bool {
     FontRef::new(bytes).is_ok_and(|f| text.chars().all(|c| matches!(c, '\n' | '\r') || f.charmap().map(c).is_some_and(|g| g.to_u32() != 0)))
 }
 
-/// Names come from the program, never a caller's guessed family.
+/// Names come from the program, never a caller's guessed family. Reading the name table is not
+/// writing the program anywhere, so a face whose embedding permissions are restricted still
+/// names itself: a font menu lists it and lets the user pick it.
 pub fn names(bytes: &[u8]) -> Result<(String, String), String> {
     use skrifa::string::StringId;
-    validate(bytes)?;
+    if bytes.len() > 64 << 20 {
+        return Err("the selected font exceeds 64 MiB".into());
+    }
     let f = FontRef::new(bytes).map_err(|e| e.to_string())?;
     let name = |id| {
         f.localized_strings(id)
@@ -48,25 +52,36 @@ pub fn names(bytes: &[u8]) -> Result<(String, String), String> {
     Ok((family, postscript))
 }
 
-/// A selected external font is document input. Require its own open-licence declaration;
-/// never turn a proprietary system-interface fallback into an exported PDF font.
+/// A selected external font is document input. Two ways qualify it:
+///
+/// * its own `/OS/2` `fsType` permits embedding and subsetting (`0`, print-and-preview or
+///   editable), which is the permission the font itself states and the one Acrobat follows; or
+/// * its name table declares an open licence (OFL, Apache, Ubuntu, Bitstream Vera, MIT), even when
+///   no `/OS/2` table says otherwise.
+///
+/// A face whose `fsType` says restricted, no-subsetting or bitmap-only is refused whatever its
+/// name table claims: those are its author's terms.
 pub fn validate_document_input(bytes: &[u8]) -> Result<(), String> {
     use skrifa::string::StringId;
     let (family, _) = names(bytes)?;
-    let key = face_key(&family);
-    if ["sourcehan", "sourceserif", "sourcesans", "notosanscjk", "notoserifcjk"].iter().any(|n| key.starts_with(n)) {
-        return Err("this font family is excluded by the project's asset policy".into());
-    }
     let f = FontRef::new(bytes).map_err(|e| e.to_string())?;
-    // An Adobe scan that could not finish fails closed, like a match.
-    if any_name_record(&f, &[StringId::COPYRIGHT_NOTICE, StringId::MANUFACTURER], |t| t.to_ascii_lowercase().contains("adobe")) != Some(false) {
-        return Err("Adobe-authored font assets are excluded by the project's asset policy".into());
+    if !crate::sfnt::embeddable(bytes, 0) {
+        return Err(format!(
+            "{family} declares embedding-restricted permissions (OS/2 fsType), so its glyphs cannot go into this document"
+        ));
     }
-    let licences = ["SIL OPEN FONT", "SIL Open Font", "Apache License", "Ubuntu Font Licence", "Bitstream Vera", "MIT License"];
-    if any_name_record(&f, &[StringId::LICENSE_DESCRIPTION], |t| licences.iter().any(|l| t.contains(l))) != Some(true) {
-        return Err("select an openly licensed font whose name table declares its licence (OFL, Apache, Ubuntu, Bitstream Vera or MIT)".into());
+    // An open licence is the clearest answer, and the one every bundled face gives.
+    let licences = ["SIL OPEN FONT", "SIL Open Font", "Apache License", "Ubuntu Font Licence", "Bitstream Vera", "MIT License", "OPL", "IPA"];
+    if any_name_record(&f, &[StringId::LICENSE_DESCRIPTION], |t| licences.iter().any(|l| t.contains(l))) == Some(true) {
+        return Ok(());
     }
-    Ok(())
+    // Otherwise the font's own `/OS/2` permission decides: installable, print-and-preview or
+    // editable all allow embedding; a face with no `/OS/2` table states none.
+    match crate::sfnt::fs_type(bytes, 0) {
+        Some(0 | 4 | 8 | 12) => Ok(()),
+        None => Ok(()),
+        Some(_) => Err("select a font whose embedding permissions allow it (editable or print-and-preview), or one that declares an open licence".into()),
+    }
 }
 
 /// Name-table text one policy check reads in all.
@@ -92,20 +107,16 @@ fn any_name_record(font: &FontRef, ids: &[skrifa::string::StringId], found: impl
     Some(false)
 }
 
-/// Validate before allocating any PDF objects, so an invalid font cannot partly mutate a doc.
-pub fn validate(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() > 16 << 20 {
-        return Err("the selected font exceeds 16 MiB".into());
+/// The checks any face must pass before glyphs are drawn from it or its program is written:
+/// a standalone program within the size cap, usable outlines and metrics, and a Unicode mapping
+/// that stays inside the program.
+fn program(bytes: &[u8]) -> Result<FontRef<'_>, String> {
+    if bytes.len() > 64 << 20 {
+        return Err("the selected font exceeds 64 MiB".into());
     }
     let font = FontRef::new(bytes).map_err(|_| "select a standalone TrueType/OpenType font (not a font collection)")?;
-    if font.fvar().is_ok() {
-        return Err("select a static instance of this variable font before embedding".into());
-    }
     if (font.glyf().is_err() && font.cff().is_err()) || font.head().is_err() || font.hhea().is_err() || font.hmtx().is_err() {
         return Err("the selected font has no usable TrueType/CFF outlines and metrics".into());
-    }
-    if font.os2().is_ok_and(|t| t.fs_type() & (0x0002 | 0x0004 | 0x0200) != 0) {
-        return Err("this font's embedding permissions prohibit editable outline embedding".into());
     }
     let m = font.metrics(Size::unscaled(), LocationRef::default());
     if m.units_per_em == 0 || font.charmap().mappings().next().is_none() {
@@ -117,7 +128,29 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
     if font.charmap().mappings().any(|(_, g)| g.to_u32() >= u32::from(m.glyph_count)) {
         return Err("the selected font maps Unicode to a glyph outside its program".into());
     }
+    Ok(font)
+}
+
+/// Validate before allocating any PDF objects, so an invalid font cannot partly mutate a doc.
+pub fn validate(bytes: &[u8]) -> Result<(), String> {
+    let font = program(bytes)?;
+    if font.fvar().is_ok() {
+        return Err("select a static instance of this variable font before embedding".into());
+    }
+    if font.os2().is_ok_and(|t| t.fs_type() & (0x0002 | 0x0004 | 0x0200) != 0) {
+        return Err("this font's embedding permissions prohibit editable outline embedding".into());
+    }
     Ok(())
+}
+
+/// Validate a face that draws its own glyph outlines into an appearance (Type 3 charprocs), which
+/// is how Add text draws an installed face: the program checks above, without the ones that only
+/// concern writing the font program into the file. Nothing of the program goes into the document —
+/// each glyph is drawn as outlines — so a face whose `/OS/2` `fsType` forbids embedding still
+/// draws (those terms cover the program, and Acrobat's own "create outlines" leaves it behind
+/// too), and a variable face draws at its default instance.
+pub fn validate_outline(bytes: &[u8]) -> Result<(), String> {
+    program(bytes).map(|_| ())
 }
 
 /// Embed the complete font once and provide separate CIDs for Unicode aliases. /ToUnicode,

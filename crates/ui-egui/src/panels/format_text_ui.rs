@@ -24,7 +24,7 @@ use craft::ui::contract::ShowContainer as _;
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::Section;
 use pdfcraft_engine::text_script::Script;
-use pdfcraft_engine::{AddedText, FontFamily, TextAlign};
+use pdfcraft_engine::{AddedText, FontFamily, TextAlign, TextRun};
 
 use crate::PdfCraftApp;
 use crate::content_ui::TextDraft;
@@ -40,6 +40,9 @@ pub(crate) enum FontPick {
     Resource(String),
     /// A standard family.
     Family(FontFamily),
+    /// One of the build's own craft-fonts families, by name: draws the whole text, Latin and
+    /// Chinese, in that face.
+    Bundled(String),
     /// Load font…: pick a font file.
     Load,
     /// Reload: look for installed fonts again.
@@ -49,6 +52,10 @@ pub(crate) enum FontPick {
 /// The standard families, in the order the font row lists them.
 const STANDARD: [FontFamily; 3] = [FontFamily::Helvetica, FontFamily::Times, FontFamily::Courier];
 
+/// What each row of the font list shows, in the row's own face: the characters a Chinese or Latin
+/// document draws, so a face's Chinese and Latin can be judged from the list itself.
+const FACE_SAMPLE: &str = "中华民族 AaBbCc 0123";
+
 impl FontPick {
     /// The key the font picker reports when the host row of this pick is run.
     fn key(&self) -> String {
@@ -56,6 +63,7 @@ impl FontPick {
             FontPick::KeepSource => "keep".to_string(),
             FontPick::Resource(resource) => format!("res:{resource}"),
             FontPick::Family(family) => format!("std:{}", family.label()),
+            FontPick::Bundled(name) => format!("fam:{name}"),
             FontPick::Load => "load".to_string(),
             FontPick::Reload => "reload".to_string(),
         }
@@ -70,6 +78,9 @@ impl FontPick {
             _ => {
                 if let Some(resource) = key.strip_prefix("res:") {
                     return Some(FontPick::Resource(resource.to_string()));
+                }
+                if let Some(name) = key.strip_prefix("fam:") {
+                    return Some(FontPick::Bundled(name.to_string()));
                 }
                 let label = key.strip_prefix("std:")?;
                 STANDARD.into_iter().find(|f| f.label() == label).map(FontPick::Family)
@@ -103,10 +114,34 @@ fn recolour(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, which: Reco
             }
         }
         Recolour::Draft => {
-            if let Some(mut style) = app.views.get(view).and_then(|v| v.session.content.draft.as_ref()).map(|d| d.style.clone()) {
-                style.set_color(rgb);
-                app.restyle_draft(ctx, view, style);
+            let Some(draft) = app.views.get(view).and_then(|v| v.session.content.draft.clone()) else { return };
+            let mut style = draft.style.clone();
+            let selected = draft
+                .selection
+                .as_ref()
+                .map(|s| crate::edit_text_ui::selected_bytes(&draft.text, s))
+                .filter(|r| !r.is_empty())
+                .map(|r| (r.start.min(draft.text.len()), r.end.min(draft.text.len())))
+                .filter(|(start, end)| start < end);
+            match selected {
+                // With part of the text selected the colour goes to that part only, as its own run.
+                Some((start, end)) => {
+                    let old = style.run_at(start).cloned();
+                    let look = TextRun {
+                        start,
+                        end,
+                        face: old.as_ref().and_then(|r| r.face.clone()),
+                        size: old.as_ref().and_then(|r| r.size),
+                        bold: old.as_ref().and_then(|r| r.bold),
+                        italic: old.as_ref().and_then(|r| r.italic),
+                        // The box's own colour picked over it leaves the run no colour of its own.
+                        color: (rgb != style.color).then_some(rgb),
+                    };
+                    style.set_run(start, end, &look);
+                }
+                None => style.set_color(rgb),
             }
+            app.restyle_draft(ctx, view, style);
         }
         Recolour::Added(page, index) => {
             let current = app.views.get(view).and_then(|v| app.session.get(v.id)).and_then(|doc| {
@@ -295,23 +330,37 @@ pub(crate) fn values(target: &Target, fmt: Option<&SelectionFormatting>, sources
     let look = target.look();
     let extras = target.extras();
     let paragraphs = target.paragraphs();
+    // Part of a box selected: the controls show that part's own look — the run it takes, if it has
+    // one — as Word shows the font of the selection, not of the whole box.
+    let at = match target {
+        Target::Draft(draft) => draft
+            .selection
+            .as_ref()
+            .map(|s| crate::edit_text_ui::selected_bytes(&draft.text, s))
+            .filter(|r| !r.is_empty())
+            .map(|r| r.start.min(draft.text.len().saturating_sub(1))),
+        _ => None,
+    };
+    let face_here = at.map_or_else(|| look.face.clone(), |at| look.face_at(at).cloned());
     let mut character = CharacterValues::default();
+    // An item drawn by a picked face shows that face's name, not the standard family it uses for
+    // the characters the face lacks.
     let shown_font = match fmt {
         Some(fmt) if fmt.font_shown != tl!("Mixed") => Some(fmt.font_shown.clone()),
         Some(_) => None,
-        None => Some(look.family.label().to_string()),
+        None => Some(face_here.as_ref().map_or_else(|| look.family.label().to_string(), |f| pdfcraft_engine::text_face_name(f))),
     };
     character.family = shown_font.clone();
     character.size = match fmt {
         Some(fmt) => fmt.size.map(|s| s as f32),
-        None => Some(look.size as f32),
+        None => Some(at.map_or(look.size, |at| look.size_at(at)) as f32),
     };
     character.color = match fmt {
         Some(fmt) => fmt.color.map(rgba),
-        None => Some(rgba(look.color)),
+        None => Some(rgba(at.map_or(look.color, |at| look.color_at(at)))),
     };
-    character.faux_bold = fmt.map_or(Some(look.bold), |f| f.bold);
-    character.faux_italic = fmt.map_or(Some(look.italic), |f| f.italic);
+    character.faux_bold = fmt.map_or(Some(at.map_or(look.bold, |at| look.bold_at(at))), |f| f.bold);
+    character.faux_italic = fmt.map_or(Some(at.map_or(look.italic, |at| look.italic_at(at))), |f| f.italic);
     character.underline = Some(extras.is_some_and(|e| e.underline));
     character.position = Some(match &paragraphs {
         Some(p) if pdfcraft_engine::text_script::is_in(p.text, p.selection.as_ref(), Script::Super) => BaselinePosition::Superscript,
@@ -339,7 +388,11 @@ pub(crate) fn values(target: &Target, fmt: Option<&SelectionFormatting>, sources
             }
         }
         (Target::Paragraph(_), None) => None,
-        _ => Some(FontPick::Family(look.family)),
+        _ => Some(match &face_here {
+            Some(pdfcraft_engine::TextFace::Builtin(name)) => FontPick::Bundled(name.clone()),
+            Some(pdfcraft_engine::TextFace::File { .. }) => FontPick::Family(look.family),
+            None => FontPick::Family(look.family),
+        }),
     };
     Values { character, paragraph, line_spacing, font }
 }
@@ -383,6 +436,17 @@ fn font_groups(sources: Option<&[(String, String)]>, installed: Option<&[pdfcraf
         groups.push(page);
     }
     groups.push(STANDARD.into_iter().map(|f| HostFontRow::face(FontPick::Family(f).key(), f.label(), None)).collect());
+    // Added text is drawn by the face itself, so the build's own families (with Chinese coverage)
+    // are offered beside the standard three; a paragraph rewrites its runs and doesn't take them.
+    if sources.is_none() {
+        let bundled: Vec<HostFontRow> = pdfcraft_engine::text_fonts::bundled_families()
+            .into_iter()
+            .map(|name| HostFontRow::face(FontPick::Bundled(name.to_string()).key(), name, None))
+            .collect();
+        if !bundled.is_empty() {
+            groups.push(bundled);
+        }
+    }
     if sources.is_some() {
         let mut more = vec![
             HostFontRow::action(FontPick::Load.key(), tl!("Load font…").to_string()),
@@ -398,25 +462,6 @@ fn font_groups(sources: Option<&[(String, String)]>, installed: Option<&[pdfcraf
     groups
 }
 
-/// The face's style as the picker's style rows name it: the face without its family's name.
-#[cfg(not(target_arch = "wasm32"))]
-fn face_style(font: &pdfcraft_engine::text_fonts::FontFile) -> &str {
-    font.face.strip_prefix(font.family.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&font.face)
-}
-
-/// The installed font file of `family`, in `style` when one is given: the face of that style, else
-/// the family's plain face, else its first.
-#[cfg(not(target_arch = "wasm32"))]
-fn pick_installed<'a>(
-    files: &'a [pdfcraft_engine::text_fonts::FontFile],
-    family: &str,
-    style: Option<&str>,
-) -> Option<&'a pdfcraft_engine::text_fonts::FontFile> {
-    let of_family = || files.iter().filter(|f| f.family == family);
-    let wanted = style.and_then(|style| of_family().find(|f| face_style(f) == style || f.face == style));
-    wanted.or_else(|| of_family().find(|f| f.face == f.family || face_style(f) == "Regular")).or_else(|| of_family().next())
-}
-
 /// Format text for `target`, and its edits applied. The colour swatch's request opens the app's
 /// colour picker, whose answer is applied to the same target when it comes. `fmt` and `sources` are
 /// the open paragraph's ([`values`]).
@@ -429,8 +474,10 @@ pub(crate) fn panel(
     sources: &[(String, String)],
 ) {
     let shown = Section::fixed(tl!("Format text").to_string()).show(ui, |ui, _| {
+        // Added text takes a face too (an installed Chinese font, say), so the scan serves every
+        // target, not just the open paragraph.
         #[cfg(not(target_arch = "wasm32"))]
-        let installed = if matches!(target, Target::Paragraph(_)) { app.installed_document_fonts(false) } else { None };
+        let installed = app.installed_document_fonts(false);
         show(
             ui,
             &target,
@@ -482,12 +529,15 @@ fn show(
     // With nothing to set it on the row still reads Auto, as production's does, not Mixed.
     text = text.line_spacing(v.line_spacing.unwrap_or(LineSpacing::Auto));
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(target, Target::Paragraph(_))
-        && let Some(installed) = installed
-    {
-        let rows = font_groups(Some(sources), Some(&installed.files));
+    if let Some(installed) = installed {
+        // The open paragraph gets the page's own fonts first; added text takes the build's
+        // families and the installed ones (its own face picker).
+        let rows = font_groups(if matches!(target, Target::Paragraph(_)) { Some(sources) } else { None }, Some(&installed.files));
         let groups: Vec<HostFontGroup<'_>> = rows.iter().map(|rows| HostFontGroup::new(None, rows)).collect();
-        let source = FontPickerSource::new(&installed.catalog).host(&groups).current_host(v.font.as_ref().map(FontPick::key));
+        // Each row's sample is drawn in that family's own face, as Word's font box draws it: the
+        // Chinese and Latin a document in this language would use, whichever of them the face covers.
+        let source =
+            FontPickerSource::new(&installed.catalog).host(&groups).preview_text(FACE_SAMPLE).current_host(v.font.as_ref().map(FontPick::key));
         return text.font_picker(source).show(ui);
     }
     // PLAN: pdf-workflows-w13 answers `installed_document_fonts` with an empty catalogue while it scans (lead ruling), so this
@@ -614,7 +664,58 @@ fn committed(edits: &[EditEvent<FormatTextChange>]) -> Vec<&FormatTextChange> {
         .collect()
 }
 
-/// Applies the edits of one pass to `target`: the engine edit that follows is one undoable change
+/// The face a catalogue family and one of its styles means for added text: the catalogue's own
+/// resolution, so a pick made in the list — shown as `宋体` or `SimSun`, at any style — reaches the
+/// file and the face the style names. The list and the drawing share one set of names, which is
+/// what makes the picker's word and the page agree.
+#[cfg(not(target_arch = "wasm32"))]
+fn face_in_catalog(catalog: &craft::font_catalog::Catalog, family: &str, style: Option<&str>) -> Option<pdfcraft_engine::TextFace> {
+    let (face, _) = catalog.resolve(family, style.unwrap_or("Regular"))?;
+    let path = face.path?;
+    Some(pdfcraft_engine::TextFace::File { path: path.to_string_lossy().into_owned(), index: u16::try_from(face.index).unwrap_or(0) })
+}
+
+/// The face an installed family (and its style row) or a build family means, for added text: a
+/// bundled craft-fonts family by name, else the installed face the catalogue resolves that family
+/// and style to.
+#[cfg(not(target_arch = "wasm32"))]
+fn picked_face(app: &mut PdfCraftApp, family: &str, style: Option<&str>) -> Option<pdfcraft_engine::TextFace> {
+    if let Some(name) = pdfcraft_engine::text_fonts::bundled_families().into_iter().find(|name| name.eq_ignore_ascii_case(family)) {
+        return Some(pdfcraft_engine::TextFace::Builtin(name.to_string()));
+    }
+    let installed = app.installed_document_fonts(false)?;
+    face_in_catalog(&installed.catalog, family, style)
+}
+
+/// What a pass of font answers sets on an added text's style: a standard family (dropping the
+/// face), a bundled family, an installed face from its family and style rows, or nothing for the
+/// answers only a paragraph takes (its own fonts, Load font…).
+fn apply_fonts(app: &mut PdfCraftApp, style: &mut AddedText, picks: Vec<FontPick>, family: Option<String>, face_style: Option<String>) {
+    for pick in picks {
+        match pick {
+            FontPick::Family(f) => {
+                style.family = f;
+                style.face = None;
+            }
+            FontPick::Bundled(name) => style.face = Some(pdfcraft_engine::TextFace::Builtin(name)),
+            FontPick::Reload => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = app.installed_document_fonts(true);
+            }
+            FontPick::KeepSource | FontPick::Resource(_) | FontPick::Load => {}
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(family) = family
+        && let Some(face) = picked_face(app, &family, face_style.as_deref())
+    {
+        style.face = Some(face);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (family, face_style);
+}
+
+/// [`apply`]'s edits applied to `target`: the engine edit that follows is one undoable change
 /// (`apply_line_format`, `restyle_draft` or an `UpdateContent`), made only when something changed.
 /// Only this pass's own edits are applied, so a second pass in a frame applies nothing again.
 pub(crate) fn apply(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, target: Target, edits: &[EditEvent<FormatTextChange>]) {
@@ -631,7 +732,20 @@ pub(crate) fn apply(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, tar
         Target::Draft(draft) => {
             let mut style = draft.style.clone();
             let mut toggled = None;
+            let mut picks = Vec::new();
+            let mut family = None;
+            let mut face_style = None;
+            // Which of the character's fields the panel set, whatever value was picked: a look
+            // set back to the box's own must clear what the selection had.
+            let mut picked = [false; 4];
             for change in &changes {
+                match change {
+                    FormatTextChange::Character(CharacterChange::Size(_)) => picked[1] = true,
+                    FormatTextChange::Character(CharacterChange::FauxBold(_)) => picked[2] = true,
+                    FormatTextChange::Character(CharacterChange::FauxItalic(_)) => picked[3] = true,
+                    FormatTextChange::Character(CharacterChange::Family(_)) | FormatTextChange::HostFont(_) => picked[0] = true,
+                    _ => {}
+                }
                 let paragraphs = Paragraphs {
                     text: &draft.text,
                     selection: draft.selection.as_ref().map(|s| crate::edit_text_ui::selected_bytes(&draft.text, s)),
@@ -639,7 +753,9 @@ pub(crate) fn apply(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, tar
                 };
                 match step(&mut style, None, Some(&paragraphs), change) {
                     Some(Special::Size(size)) => style.size = size,
-                    Some(Special::Font(FontPick::Family(family))) => style.family = family,
+                    Some(Special::Font(pick)) => picks.push(pick),
+                    Some(Special::Family(name)) => family = Some(name),
+                    Some(Special::Style(name)) => face_style = Some(name),
                     Some(Special::Script(script)) => {
                         let mut next = toggled.take().unwrap_or_else(|| (*draft).clone());
                         if crate::edit_text_ui::toggle_script(&mut next.text, &mut next.selection, script) {
@@ -649,24 +765,80 @@ pub(crate) fn apply(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, tar
                     _ => {}
                 }
             }
+            apply_fonts(app, &mut style, picks, family, face_style);
             if let Some(next) = toggled
                 && let Some(slot) = app.views.get_mut(view)
             {
                 slot.session.content.draft = Some(next);
             }
-            if style != draft.style {
-                app.restyle_draft(ctx, view, style);
+            // With part of the text selected, a font, size, weight or colour picked changes that
+            // part only: the rest of the box keeps its look, as in Acrobat. The selected bytes
+            // record it as their own run.
+            let selected = draft
+                .selection
+                .as_ref()
+                .map(|s| crate::edit_text_ui::selected_bytes(&draft.text, s))
+                .filter(|r| !r.is_empty())
+                .map(|r| (r.start.min(draft.text.len()), r.end.min(draft.text.len())))
+                .filter(|(start, end)| start < end);
+            let before = &draft.style;
+            let mut next = match selected {
+                Some((start, end)) => {
+                    let own_face = before.face.clone();
+                    let mut look = TextRun {
+                        start,
+                        end,
+                        face: before.face_at(start).cloned().filter(|f| before.face.as_ref() != Some(f)),
+                        size: Some(before.size_at(start)).filter(|s| *s != before.size),
+                        bold: Some(before.bold_at(start)).filter(|b| *b != before.bold),
+                        italic: Some(before.italic_at(start)).filter(|i| *i != before.italic),
+                        color: Some(before.color_at(start)).filter(|c| *c != before.color),
+                    };
+                    if picked[0] {
+                        look.face = style.face.clone().filter(|f| own_face.as_ref() != Some(f));
+                    }
+                    if picked[1] {
+                        look.size = (style.size != before.size).then_some(style.size);
+                    }
+                    if picked[2] {
+                        look.bold = (style.bold != before.bold).then_some(style.bold);
+                    }
+                    if picked[3] {
+                        look.italic = (style.italic != before.italic).then_some(style.italic);
+                    }
+                    if style.color != before.color {
+                        look.color = Some(style.color);
+                    }
+                    let mut next = before.clone();
+                    // Alignment still follows the picked paragraphs; the box's own look is what
+                    // the text outside the selection keeps.
+                    next.align = style.align;
+                    next.aligns = style.aligns.clone();
+                    next.set_run(start, end, &look);
+                    next
+                }
+                None => style,
+            };
+            next.drop_stale_ink();
+            if next != *before {
+                app.restyle_draft(ctx, view, next);
             }
         }
         Target::Added { page, index, text } => {
             let mut style = text.clone();
+            let mut picks = Vec::new();
+            let mut family = None;
+            let mut face_style = None;
             for change in &changes {
                 match step(&mut style, None, None, change) {
                     Some(Special::Size(size)) => style.size = size,
-                    Some(Special::Font(FontPick::Family(family))) => style.family = family,
+                    Some(Special::Font(pick)) => picks.push(pick),
+                    Some(Special::Family(name)) => family = Some(name),
+                    Some(Special::Style(name)) => face_style = Some(name),
                     _ => {}
                 }
             }
+            apply_fonts(app, &mut style, picks, family, face_style);
             if style != text {
                 // The reusable style follows the selection only when the edit took, so a refused one adds nothing odd later.
                 if app.apply_edit(
@@ -679,13 +851,19 @@ pub(crate) fn apply(ctx: &egui::Context, app: &mut PdfCraftApp, view: usize, tar
         }
         Target::Armed(text) => {
             let mut style = text.clone();
+            let mut picks = Vec::new();
+            let mut family = None;
+            let mut face_style = None;
             for change in &changes {
                 match step(&mut style, None, None, change) {
                     Some(Special::Size(size)) => style.size = size,
-                    Some(Special::Font(FontPick::Family(family))) => style.family = family,
+                    Some(Special::Font(pick)) => picks.push(pick),
+                    Some(Special::Family(name)) => family = Some(name),
+                    Some(Special::Style(name)) => face_style = Some(name),
                     _ => {}
                 }
             }
+            apply_fonts(app, &mut style, picks, family, face_style);
             if style != text {
                 app.text_style = style;
             }
@@ -727,6 +905,9 @@ fn apply_paragraph(ctx: &egui::Context, app: &mut PdfCraftApp, ed: &mut LineEdit
                     changed = true;
                 }
                 FontPick::Load => app.pick_files(crate::files::FilePurpose::TextFont { page: ed.page }, false),
+                // A paragraph's runs are rewritten with resources; the build's own families aren't
+                // a face a paragraph takes.
+                FontPick::Bundled(_) => {}
                 FontPick::Reload => {
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = app.installed_document_fonts(true);
@@ -739,7 +920,10 @@ fn apply_paragraph(ctx: &egui::Context, app: &mut PdfCraftApp, ed: &mut LineEdit
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(family) = family {
-        let path = app.installed_document_fonts(false).and_then(|i| pick_installed(&i.files, &family, style.as_deref()).map(|f| f.path.clone()));
+        let path = app
+            .installed_document_fonts(false)
+            .and_then(|i| i.catalog.resolve(&family, style.as_deref().unwrap_or("Regular")))
+            .and_then(|(face, _)| face.path);
         if let Some(path) = path {
             app.use_paths(ctx, crate::files::FilePurpose::TextFont { page: ed.page }, &[path]);
         }
@@ -854,6 +1038,60 @@ mod tests {
     }
 
     #[test]
+    fn a_family_and_style_picked_in_the_list_reach_the_face_the_catalogue_resolves() {
+        // The list and the page share one catalogue, so the name a row shows (宋体 in a Chinese
+        // interface, SimSun in an English one) and the style row under it resolve to the file the
+        // page then draws with — never a name comparison that a localized family would miss.
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let regular = assets.join("Inter-Regular.ttf");
+        let medium = assets.join("Inter-Medium.ttf");
+        if !regular.is_file() {
+            eprintln!("skipping the catalogue check: no test fonts");
+            return;
+        }
+        let catalog = craft::font_catalog::Catalog::of_files(vec![regular.clone(), medium]);
+        let pick = |family: &str, style: Option<&str>| face_in_catalog(&catalog, family, style);
+        let file = |path: &std::path::Path| Some(pdfcraft_engine::TextFace::File { path: path.to_string_lossy().into_owned(), index: 0 });
+        assert_eq!(pick("Inter", None), file(&regular), "the family's regular face");
+        assert_eq!(pick("Inter", Some("Medium")), file(&assets.join("Inter-Medium.ttf")), "the style row's own face");
+        assert_eq!(pick("inter", Some("Medium")), file(&assets.join("Inter-Medium.ttf")), "family names ignore case");
+        assert_eq!(pick("No Such Family", None), None, "a family the catalogue lacks resolves to nothing");
+    }
+
+    #[test]
+    fn an_added_text_takes_a_picked_face_and_a_standard_family_drops_it() {
+        let Some(family) = pdfcraft_engine::text_fonts::bundled_families().first().copied() else {
+            eprintln!("skipping the picked-face check: built without craft-fonts (set CRAFT_FONTS_DIR)");
+            return;
+        };
+        let pick = |pick: FontPick| vec![set(FormatTextChange::HostFont(pick.key()))];
+        let mut app = app_with_text();
+        let depth = undo_depth(&app);
+        let text = item(&app);
+        apply(&egui::Context::default(), &mut app, 0, Target::Added { page: 0, index: 0, text }, &pick(FontPick::Bundled(family.to_string())));
+        assert_eq!(item(&app).face, Some(pdfcraft_engine::TextFace::Builtin(family.to_string())), "the bundled family draws the item");
+        assert_eq!(undo_depth(&app), depth + 1, "one edit for the face");
+
+        // Picking a standard family sends it back to the standard font (and clears the face).
+        let text = item(&app);
+        apply(
+            &egui::Context::default(),
+            &mut app,
+            0,
+            Target::Added { page: 0, index: 0, text },
+            &pick(FontPick::Family(pdfcraft_engine::FontFamily::Times)),
+        );
+        assert_eq!((item(&app).family, item(&app).face), (pdfcraft_engine::FontFamily::Times, None));
+
+        // The style the next text gets takes a face too, with no document edit.
+        let armed = app.text_style.clone();
+        let depth = undo_depth(&app);
+        apply(&egui::Context::default(), &mut app, 0, Target::Armed(armed), &pick(FontPick::Bundled(family.to_string())));
+        assert_eq!(app.text_style.face, Some(pdfcraft_engine::TextFace::Builtin(family.to_string())));
+        assert_eq!(undo_depth(&app), depth, "an armed style changes nothing yet");
+    }
+
+    #[test]
     fn a_paragraph_family_alignment_pick_follows_the_selection() {
         let at = |text: &'static str, selection: Option<Range<usize>>, tidy| Paragraphs { text, selection, tidy };
         let fresh = || AddedText { align: TextAlign::Left, ..Default::default() };
@@ -887,5 +1125,125 @@ mod tests {
         let pick = vec![set(FormatTextChange::Paragraph(ParagraphChange::Align(PanelAlign::Center)))];
         apply(&egui::Context::default(), &mut app, 0, Target::Draft(Box::new(draft)), &pick);
         assert_eq!(item(&app).align, TextAlign::Center);
+    }
+
+    /// A family picked by its name alone (no style row, a name the catalogue lists as an alias) still
+    /// reaches a face: `STLiti` is 华文隶书, which Windows names only `STLiti` and lists as `Regular`.
+    #[test]
+    fn a_family_named_without_a_style_still_reaches_its_face() {
+        let path = std::path::PathBuf::from(r"C:\Windows\Fonts\STLITI.TTF");
+        if !path.is_file() {
+            return;
+        }
+        let catalog = craft::font_catalog::Catalog::of_files(vec![path.clone()]);
+        for style in [None, Some("Regular"), Some("Italic")] {
+            let face = face_in_catalog(&catalog, "STLiti", style);
+            assert!(face.is_some(), "STLiti at {style:?} resolves to no face");
+        }
+        assert_eq!(catalog.styles("STLiti").len(), 1);
+    }
+    #[test]
+    fn italic_picked_with_text_selected_changes_that_part_only() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        app.set_option(&egui::Context::default(), "language", "en").unwrap();
+        app.open_bytes(&egui::Context::default(), "a.pdf", None, one_page_pdf()).unwrap();
+        let text = AddedText { rect: [20.0, 200.0, 220.0, 220.0], text: "上去下来".into(), size: 12.0, ..Default::default() };
+        assert!(app.apply_edit(&egui::Context::default(), pdfcraft_engine::Edit::AddText { page: 0, text }));
+        let mut draft = open_draft(&mut app);
+        draft.selection = Some(craft::text::ui::editor::TextSelection::new(2, 4));
+        app.views[0].session.content.draft = Some(draft.clone());
+        let depth = undo_depth(&app);
+        apply(
+            &egui::Context::default(),
+            &mut app,
+            0,
+            Target::Draft(Box::new(draft)),
+            &[set(FormatTextChange::Character(CharacterChange::FauxItalic(true)))],
+        );
+
+        let after = item(&app);
+        assert!(!after.italic, "the box's own text stays upright");
+        assert_eq!(after.runs.len(), 1, "{:?}", after.runs);
+        assert_eq!((after.runs[0].start, after.runs[0].end), (6, 12), "下来 alone takes the slant");
+        assert_eq!(after.runs[0].italic, Some(true));
+        assert!(!after.italic_at(0), "上去 stays upright");
+        assert!(after.italic_at(6), "下来 is slanted");
+        assert_eq!(undo_depth(&app), depth + 1, "one undoable change");
+
+        // Pressed again on the same selection: the part goes back to the box's upright text.
+        let draft = app.views[0].session.content.draft.clone().unwrap();
+        apply(
+            &egui::Context::default(),
+            &mut app,
+            0,
+            Target::Draft(Box::new(draft)),
+            &[set(FormatTextChange::Character(CharacterChange::FauxItalic(false)))],
+        );
+        let after = item(&app);
+        assert!(after.runs.is_empty(), "{:?}", after.runs);
+        assert!(!after.italic_at(6));
+    }
+
+    /// Acrobat's way: with part of the box selected, a font picked changes that part only. The
+    /// rest keeps the box's own look, and the part records its look as a run of its own, so a
+    /// reopen, a redraw and a search see the same text.
+    #[test]
+    fn a_face_picked_with_text_selected_changes_that_part_only() {
+        let Some(family) = pdfcraft_engine::text_fonts::bundled_families().first().copied() else {
+            eprintln!("skipping the selection check: built without craft-fonts (set CRAFT_FONTS_DIR)");
+            return;
+        };
+        let mut app = PdfCraftApp::for_unit_tests();
+        app.set_option(&egui::Context::default(), "language", "en").unwrap();
+        app.open_bytes(&egui::Context::default(), "a.pdf", None, one_page_pdf()).unwrap();
+        let text = AddedText { rect: [20.0, 200.0, 220.0, 220.0], text: "上去下来".into(), size: 12.0, ..Default::default() };
+        assert!(app.apply_edit(&egui::Context::default(), pdfcraft_engine::Edit::AddText { page: 0, text }));
+        // The last two characters, 下来, selected in the open box.
+        let mut draft = open_draft(&mut app);
+        draft.selection = Some(craft::text::ui::editor::TextSelection::new(2, 4));
+        app.views[0].session.content.draft = Some(draft.clone());
+        let depth = undo_depth(&app);
+        let pick = vec![set(FormatTextChange::HostFont(FontPick::Bundled(family.to_string()).key()))];
+        apply(&egui::Context::default(), &mut app, 0, Target::Draft(Box::new(draft)), &pick);
+
+        let after = item(&app);
+        assert_eq!(after.text, "上去下来", "the text is untouched");
+        assert_eq!(after.size, 12.0, "the box's own size stays");
+        assert_eq!(after.face, None, "so does the box's own face");
+        assert_eq!(after.runs.len(), 1, "{:?}", after.runs);
+        let run = &after.runs[0];
+        assert_eq!((run.start, run.end), (6, 12), "下来 alone takes the face");
+        assert_eq!(run.face, Some(pdfcraft_engine::TextFace::Builtin(family.to_string())));
+        assert_eq!(after.face_at(0), None, "上去 keeps the standard font");
+        assert_eq!(after.face_at(12 - 1), run.face.as_ref(), "下来 draws in the picked face");
+        assert_eq!(undo_depth(&app), depth + 1, "one undoable change");
+
+        // A size picked with the same selection leaves the face in place and sets the size alone.
+        let draft = app.views[0].session.content.draft.clone().unwrap();
+        apply(
+            &egui::Context::default(),
+            &mut app,
+            0,
+            Target::Draft(Box::new(draft)),
+            &[set(FormatTextChange::Character(CharacterChange::Size(24.0)))],
+        );
+        let after = item(&app);
+        assert_eq!(after.size, 12.0, "the box's own size still stays");
+        assert_eq!(after.runs.len(), 1);
+        assert_eq!((after.runs[0].face.clone(), after.runs[0].size), (Some(pdfcraft_engine::TextFace::Builtin(family.to_string())), Some(24.0)));
+        assert_eq!(after.size_at(9), 24.0);
+
+        // The box's own look picked over the selection sends it back to the item's.
+        let draft = app.views[0].session.content.draft.clone().unwrap();
+        apply(
+            &egui::Context::default(),
+            &mut app,
+            0,
+            Target::Draft(Box::new(draft)),
+            &[set(FormatTextChange::Character(CharacterChange::Size(12.0)))],
+        );
+        let after = item(&app);
+        assert_eq!(after.runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), vec![(6, 12)]);
+        assert!(after.runs[0].size.is_none(), "the size goes back with the box's");
     }
 }

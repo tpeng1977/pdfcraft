@@ -782,7 +782,7 @@ mod tests {
         let host = Host::builder(AppInfo { id: "pdfcraft", name: "PdfCraft", version: "0" }).files(files.clone()).build();
         let (intake, _) = FileIntake::new(Wake::none());
         let clipboard = Clipboard::new(EventClipboard::new(|| 0, |_| Ok(0)));
-        let services = crate::AppServices::new(Wake::none(), clipboard, None, None, intake, FileWatch::new(Wake::none()).inline());
+        let services = crate::AppServices::new(Wake::none(), clipboard, None, intake, FileWatch::new(Wake::none()).inline());
         let mut app = PdfCraftApp::with_host(Arc::new(host), services);
         let key = PrivateKey::generate_p256().unwrap();
         let cert = Certificate::self_signed(&Name::build("../x", "", "", "", ""), &key, sign::Time::from_unix(0), 1, &[1]).unwrap();
@@ -1073,7 +1073,7 @@ mod tests {
         let (intake, _) = craft::platform::open::FileIntake::new(craft::host::Wake::none());
         let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::EventClipboard::new(|| 0, |_| Ok(0)));
         let watch = craft::platform::watch::FileWatch::new(craft::host::Wake::none()).inline();
-        let services = crate::AppServices::new(craft::host::Wake::none(), clipboard, None, None, intake, watch);
+        let services = crate::AppServices::new(craft::host::Wake::none(), clipboard, None, intake, watch);
         let mut import_app = PdfCraftApp::with_host(std::sync::Arc::new(host), services);
         let mut import_draft = SignDraft::new(0, None, None, None, &[]);
         import_draft.new_id.create = false;
