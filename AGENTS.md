@@ -70,7 +70,7 @@ PdfCraft is a PDF viewer and editor: a Rust workspace with an egui desktop app (
 - `crates/`: one crate per concern, in layers. Nothing below the UI layer depends on egui, winit, eframe or rfd; `cos`, `filters`, `crypt` and `arlington` stay standalone. `crates/ui-egui` is the UI; `crates/engine` and `crates/automation` hold the commands and tools the CLI, MCP and UI share.
 - `parity/`: one entry per user-facing feature; `cargo xtask parity` checks that a `shipped` entry cites an existing test.
 - `docs/`: architecture, development, localization, MCP, releasing and contributors; status is in `ROADMAP.md`, `docs/gaps.md` and `docs/roadmap.md`. `plan/` is an optional gitignored notebook.
-- `docs/development.md` covers building and the environment variables the app reads.
+- `docs/development.md` covers building and the environment variables the app reads. `docs/joyshop-private-build.md` says what this tree's private Joyshop build changes: no updater at all, and the shown version.
 
 ## Checks
 
