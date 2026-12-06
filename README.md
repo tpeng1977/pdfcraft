@@ -40,6 +40,17 @@
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
 
+> [!IMPORTANT]
+> **This tree is the private Joyshop build, `Joyshop V1.1`.** It is built from the official PdfCraft
+> source and adds **Chinese font support when editing a PDF**: the installed CJK faces — 宋体, 黑体,
+> 楷体, 仿宋, 隶书 (STLiti) and the other TrueType collections (TTC/OTC) — are offered in the font
+> picker and embedded on save, CJK text is written as Type3 glyph outlines with a ToUnicode map so
+> it stays selectable, and a selection inside one text box can change its font, size, bold, italic
+> and colour on its own. It never checks for, downloads or installs an update; the version shows as
+> `Joyshop V1.1`. See [`docs/joyshop-private-build.md`](docs/joyshop-private-build.md).
+>
+> 本仓库是自用的 Joyshop 私有版：在官方版本的基础上，增加了 PDF 编辑时的中文字体支持，去掉了自动升级功能。
+
 <br>
 
 <p align="center">
